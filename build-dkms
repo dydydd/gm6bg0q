@@ -1,0 +1,165 @@
+#!/bin/sh
+set -eu
+
+die() {
+  printf '错误：%s\n' "$1" >&2
+  exit 1
+}
+
+kernel_dir=""
+dkms_kernelrelease="${KERNELRELEASE:-}"
+
+for arg in "$@"; do
+  case "$arg" in
+    KERNELRELEASE=*)
+      dkms_kernelrelease="${arg#KERNELRELEASE=}"
+      ;;
+    -*)
+      die "不支持的参数：$arg"
+      ;;
+    *)
+      if [ -n "$kernel_dir" ]; then
+        die "参数过多"
+      fi
+      kernel_dir="$arg"
+      ;;
+  esac
+done
+
+if [ -z "$kernel_dir" ]; then
+  kernel_dir="${KERNEL_SOURCE_DIR:-${kernel_source_dir:-}}"
+fi
+[ -n "$kernel_dir" ] || die "缺少内核源码目录"
+[ -d "$kernel_dir" ] || die "内核源码目录不存在"
+[ -r "$kernel_dir/.config" ] || die "缺少内核配置 .config"
+
+config="$kernel_dir/.config"
+grep -qx 'CONFIG_RUST=y' "$config" || die "内核未启用 CONFIG_RUST"
+
+expected=$(sed -n 's/^CONFIG_RUSTC_VERSION_TEXT="\(.*\)"$/\1/p' "$config" | sed -n '1p')
+[ -n "$expected" ] || die "内核未记录 Rust 编译器版本"
+
+release_file="$kernel_dir/include/config/kernel.release"
+[ -r "$release_file" ] || die "缺少目标内核版本文件"
+target_release=$(sed -n '1p' "$release_file")
+[ -n "$target_release" ] || die "目标内核版本为空"
+
+if [ -n "$dkms_kernelrelease" ] && [ "$dkms_kernelrelease" != "$target_release" ]; then
+  die "KERNELRELEASE 与目标内核不匹配"
+fi
+
+build_dir=$(pwd -P)
+[ -n "$build_dir" ] || die "无法确定 DKMS 构建目录"
+
+rustc_libdir() {
+  bindir=$(dirname -- "$1")
+  if [ -d "$bindir/../lib" ]; then
+    (CDPATH= cd -- "$bindir/../lib" && pwd -P) || true
+  fi
+}
+
+probe_version() {
+  bin=$1
+  lib=$2
+  if [ -n "$lib" ]; then
+    LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin" --version 2>/dev/null
+  else
+    "$bin" --version 2>/dev/null
+  fi
+}
+
+selected=""
+selected_lib=""
+
+try_compiler() {
+  bin=$1
+  [ -x "$bin" ] || return 1
+  lib=$(rustc_libdir "$bin")
+  if out=$(probe_version "$bin" "$lib"); then
+    if [ "$out" = "$expected" ]; then
+      selected=$bin
+      selected_lib=$lib
+      return 0
+    fi
+  fi
+  return 1
+}
+
+try_system_compiler() {
+  bin=/usr/bin/rustc
+  [ ! -L "$bin" ] || return 1
+  [ -f "$bin" ] && [ -x "$bin" ] || return 1
+  [ "$bin" -ef /usr/bin/rustup ] && return 1
+  try_compiler "$bin"
+}
+
+if [ -n "${KERNEL_RUSTC:-}" ]; then
+  case "$KERNEL_RUSTC" in
+    /*) ;;
+    *) die "KERNEL_RUSTC 必须是绝对路径" ;;
+  esac
+  [ -x "$KERNEL_RUSTC" ] || die "指定的 Rust 编译器不可执行"
+  lib=$(rustc_libdir "$KERNEL_RUSTC")
+  if ! out=$(probe_version "$KERNEL_RUSTC" "$lib"); then
+    die "无法查询指定的 Rust 编译器"
+  fi
+  [ "$out" = "$expected" ] || die "Rust 编译器版本与内核不匹配"
+  selected=$KERNEL_RUSTC
+  selected_lib=$lib
+else
+  version=$(printf '%s\n' "$expected" |
+    sed -n 's/^rustc \([0-9][0-9]*\(\.[0-9][0-9]*\)*\).*$/\1/p' | sed -n '1p')
+  [ -n "$version" ] || die "无法解析 Rust 编译器版本"
+  for candidate in \
+    "/opt/gm6bg0q/rust/$version/usr/bin/rustc" \
+    /opt/gm6bg0q/rust/usr/bin/rustc; do
+    if try_compiler "$candidate"; then
+      break
+    fi
+  done
+  if [ -z "$selected" ]; then
+    try_system_compiler || true
+  fi
+  [ -n "$selected" ] || die "未找到与内核匹配的 Rust 编译器"
+fi
+
+export KERNEL_RUSTC="$selected"
+
+set -- -C "$kernel_dir" M="$build_dir"
+if [ -n "$dkms_kernelrelease" ]; then
+  set -- "$@" KERNELRELEASE="$dkms_kernelrelease"
+fi
+set -- "$@" RUSTC="$selected" KERNEL_RUSTC="$selected" modules
+
+if [ -n "$selected_lib" ]; then
+  export LD_LIBRARY_PATH="$selected_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+make "$@"
+
+cmd_file="$build_dir/.gm6_logic.o.cmd"
+[ -f "$cmd_file" ] || die "缺少构建命令记录 .gm6_logic.o.cmd"
+editions=$(grep -oE -- '--edition=[0-9]+' "$cmd_file" 2>/dev/null | sort -u)
+[ "$editions" = '--edition=2024' ] || die "实际构建未使用 Rust 2024 版"
+
+logic_obj="$build_dir/gm6_logic.o"
+[ -f "$logic_obj" ] || die "缺少生成的目标文件 gm6_logic.o"
+if ! nm_out=$(nm -u "$logic_obj" 2>/dev/null); then
+  die "无法检查模块目标文件符号"
+fi
+if printf '%s\n' "$nm_out" | grep -Eq 'panicking|panic_const'; then
+  die "模块目标文件包含 panic 符号"
+fi
+
+ko="$build_dir/gm6bg0q.ko"
+[ -f "$ko" ] || die "缺少生成的模块 gm6bg0q.ko"
+
+if ! vermagic_out=$(modinfo -F vermagic "$ko" 2>/dev/null); then
+  die "无法读取模块 vermagic"
+fi
+vermagic=$(printf '%s\n' "$vermagic_out" | sed -n '1p')
+[ -n "$vermagic" ] || die "无法读取模块 vermagic"
+
+case "$vermagic" in
+  "$target_release"|"$target_release "*) ;;
+  *) die "模块 vermagic 与目标内核不匹配" ;;
+esac

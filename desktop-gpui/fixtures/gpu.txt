@@ -1,0 +1,5 @@
+panel card1-eDP-1: connected=no enabled=no vendor=0x1002 owner=unknown
+panel card2-eDP-2: connected=yes enabled=no vendor=0x10de owner=unknown
+dynamic_boost_support[0]: Supported
+ac_online: yes
+nvidia-powerd: not visible

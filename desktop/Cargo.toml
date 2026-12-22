@@ -1,0 +1,9 @@
+[package]
+name = "gm6bg0q-center"
+version = "0.2.1"
+edition = "2024"
+publish = false
+repository = "https://github.com/dydydd/gm6bg0q"
+license = "GPL-2.0-only"
+[dependencies]
+gtk = { package = "gtk4", version = "=0.11.5" }

@@ -1,0 +1,35 @@
+pkgname=gm6bg0q-rust
+pkgver=1.100.1
+pkgrel=1
+pkgdesc="本地私有 Rust 编译器"
+arch=('x86_64')
+license=('Apache-2.0 OR MIT')
+depends=('gcc' 'glibc' 'llvm-libs' 'zlib')
+options=('!strip' '!debug')
+source=('rust.zst')
+noextract=('rust.zst')
+sha256sums=('dbd3f7e023415feb3ab2863755ba02330cfc64b96d870b187d91f3728665569c')
+
+package() {
+  local opt="$pkgdir/opt/gm6bg0q/rust/$pkgver"
+  local stage="$srcdir/stage"
+
+  mkdir -p "$stage"
+  bsdtar -xf "$srcdir/rust.zst" -C "$stage" \
+    'usr/bin/rustc' \
+    'usr/lib/librustc_driver-*.so' \
+    'usr/lib/libstd-*.so' \
+    'usr/lib/rustlib/x86_64-unknown-linux-gnu/lib' \
+    'usr/share/licenses/rust'
+
+  mkdir -p "$opt/usr/bin" "$opt/usr/lib/rustlib/x86_64-unknown-linux-gnu"
+  mkdir -p "$pkgdir/usr/share/licenses/$pkgname"
+
+  cp -a "$stage/usr/bin/rustc" "$opt/usr/bin/"
+  cp -a "$stage/usr/lib"/librustc_driver-*.so "$opt/usr/lib/"
+  cp -a "$stage/usr/lib"/libstd-*.so "$opt/usr/lib/"
+  cp -a "$stage/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib" \
+    "$opt/usr/lib/rustlib/x86_64-unknown-linux-gnu/"
+  cp -a "$stage/usr/share/licenses/rust/." \
+    "$pkgdir/usr/share/licenses/$pkgname/"
+}

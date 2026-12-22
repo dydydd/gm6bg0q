@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=蛟龙 16K 控制中心
+Comment=管理蛟龙 16K 设备
+Exec=gm6bg0q-center
+Icon=preferences-system
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=true

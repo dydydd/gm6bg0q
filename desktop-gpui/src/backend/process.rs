@@ -1,0 +1,370 @@
+//! Process-backed CLI adapter.
+//!
+//! Reads use the sibling-aware resolver (`GM6BG0Q_CLI`, then a sibling
+//! `gm6bg0q`, then `/usr/bin/gm6bg0q`) and only the five documented read
+//! commands. Writes intentionally ignore that resolver: every confirmed write
+//! is executed through the fixed, trusted pair
+//! `/usr/bin/pkexec /usr/bin/gm6bg0q <validated arguments>`. Environment
+//! overrides and siblings can therefore never become a privilege-escalation
+//! path.
+
+use std::{env, ffi::OsStr, io, path::PathBuf, process::Command};
+
+#[cfg(test)]
+use super::cli_path::DEFAULT_CLI;
+use super::{Backend, Snapshot, command::Action, mock::mock_snapshot, parser::parse_snapshot};
+#[cfg(test)]
+use std::path::Path;
+
+/// Fixed privilege helper. Never configurable from the environment.
+pub const PKEXEC: &str = "/usr/bin/pkexec";
+/// Fixed installed CLI used for every write. Never configurable from the
+/// environment or a sibling executable.
+pub const INSTALLED_CLI: &str = "/usr/bin/gm6bg0q";
+
+const CPU_CURVE_PREVIEW: &str = "0:30,55/50:45,75/70:80,85/80:100";
+const GPU_CURVE_PREVIEW: &str = "0:30,50/45:50,70/65:80,80/75:100";
+
+#[derive(Clone, Debug)]
+pub struct CliBackend {
+    cli: PathBuf,
+    mock: bool,
+}
+
+/// Build the exact argv used for a confirmed write. Kept public so the
+/// allowlist can be asserted without ever spawning a privileged process.
+pub fn write_command(action: &Action) -> (PathBuf, Vec<String>) {
+    let mut arguments = Vec::with_capacity(action.arguments().len() + 1);
+    arguments.push(INSTALLED_CLI.to_owned());
+    arguments.extend(action.arguments());
+    (PathBuf::from(PKEXEC), arguments)
+}
+
+/// Mock mode is opt-in and requires the exact documented value `1`.
+pub fn mock_enabled() -> bool {
+    env::var_os("GM6BG0Q_MOCK").as_deref() == Some(OsStr::new("1"))
+}
+
+impl CliBackend {
+    pub fn discover() -> Self {
+        Self {
+            cli: super::cli_path::resolve_cli_path(),
+            mock: mock_enabled(),
+        }
+    }
+
+    /// Explicit constructor used by tests and embedders. No process is run
+    /// here; startup stays read-only.
+    #[cfg(test)]
+    pub fn new(cli: impl Into<PathBuf>, mock: bool) -> Self {
+        Self {
+            cli: cli.into(),
+            mock,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cli_path(&self) -> &Path {
+        &self.cli
+    }
+
+    #[cfg(test)]
+    pub const fn is_mock(&self) -> bool {
+        self.mock
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(&self.cli)
+            .args(args)
+            .output()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    format!(
+                        "找不到 gm6bg0q：{}（可通过 GM6BG0Q_CLI 指定，或安装到 /usr/bin/gm6bg0q）",
+                        self.cli.display()
+                    )
+                } else if error.kind() == io::ErrorKind::PermissionDenied {
+                    format!("无权限执行 gm6bg0q：{}（{error}）", self.cli.display())
+                } else {
+                    format!("执行 gm6bg0q 失败：{error}")
+                }
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = if !stderr.is_empty() {
+                compact_detail(&stderr)
+            } else if !stdout.is_empty() {
+                compact_detail(&stdout)
+            } else {
+                format!("退出码 {}", output.status)
+            };
+            return Err(format!(
+                "`gm6bg0q {}` 失败（{}）：{detail}",
+                args.join(" "),
+                output.status
+            ));
+        }
+
+        String::from_utf8(output.stdout).map_err(|_| "gm6bg0q 输出不是有效 UTF-8 文本".to_owned())
+    }
+
+    fn run_write(&self, action: &Action) -> Result<String, String> {
+        let (program, arguments) = write_command(action);
+        let output = Command::new(&program)
+            .args(&arguments)
+            .output()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    format!(
+                        "找不到 Polkit 授权程序 {PKEXEC}；写入必须由已安装的 {INSTALLED_CLI} 完成"
+                    )
+                } else {
+                    format!("调用 {PKEXEC} 失败：{error}")
+                }
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = if !stderr.is_empty() {
+                compact_detail(&stderr)
+            } else if !stdout.is_empty() {
+                compact_detail(&stdout)
+            } else {
+                format!("退出码 {}", output.status)
+            };
+            return Err(format!(
+                "`gm6bg0q {}` 未获授权或执行失败：{detail}",
+                action.arguments().join(" ")
+            ));
+        }
+
+        let detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if detail.is_empty() {
+            Ok(action.summary())
+        } else {
+            Ok(detail)
+        }
+    }
+}
+
+/// Keep user-facing errors short. A failing old CLI often prints its whole
+/// usage block; the UI and `--check` only need one actionable line.
+fn compact_detail(raw: &str) -> String {
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return "命令没有输出错误详情".to_owned();
+    };
+    let lower = raw.to_ascii_lowercase();
+    let looks_like_help = lower.contains("usage")
+        || lower.contains("用法")
+        || lower.contains("invalid command")
+        || lower.contains("invalid subcommand")
+        || lower.contains("unrecognized subcommand")
+        || lower.contains("unexpected argument")
+        || lower.contains("for more information")
+        || raw.contains("gm6bg0q [");
+    if looks_like_help {
+        return "旧版命令行不接受这个子命令".to_owned();
+    }
+    let mut text = first.to_owned();
+    if text.chars().count() > 220 {
+        text = text.chars().take(217).collect::<String>() + "…";
+    }
+    text
+}
+
+fn old_cli_hint(command: &str, error: String) -> String {
+    let lower = error.to_ascii_lowercase();
+    let likely_old_cli = lower.contains("invalid")
+        || lower.contains("unexpected")
+        || lower.contains("unrecognized")
+        || lower.contains("usage")
+        || error.contains("gm6bg0q [")
+        || error.contains("用法")
+        || error.contains("旧版命令行");
+    if likely_old_cli {
+        format!(
+            "旧版 CLI 可能不支持 `{command}`；请升级 gm6bg0q 到 0.3.1 或更新版本，或设置 GM6BG0Q_CLI。"
+        )
+    } else {
+        error
+    }
+}
+
+impl Backend for CliBackend {
+    fn read_snapshot(&self) -> Result<Snapshot, String> {
+        if self.mock {
+            return Ok(mock_snapshot());
+        }
+
+        let status = self
+            .run(&["status"])
+            .map_err(|error| format!("读取 status 失败：{error}"))?;
+        let sensors = self
+            .run(&["sensors"])
+            .map_err(|error| format!("读取 sensors 失败：{error}"))?;
+        let gpu = self
+            .run(&["gpu"])
+            .map_err(|error| old_cli_hint("gpu", format!("读取 gpu 失败：{error}")))?;
+        let boost = self
+            .run(&["boost"])
+            .map_err(|error| old_cli_hint("boost", format!("读取 boost 失败：{error}")))?;
+        let curve = self
+            .run(&["curve", CPU_CURVE_PREVIEW, GPU_CURVE_PREVIEW])
+            .map_err(|error| old_cli_hint("curve", format!("读取 curve 失败：{error}")))?;
+
+        parse_snapshot(&status, &sensors, &gpu, &boost, &curve).map_err(|error| {
+            format!(
+                "无法解析 gm6bg0q 输出：{error}\n请确认 CLI 为支持 status/sensors/gpu/boost/curve 的新版本。"
+            )
+        })
+    }
+
+    fn apply(&self, action: &Action) -> Result<String, String> {
+        if self.mock {
+            return Ok(format!("mock: {}", action.summary()));
+        }
+        self.run_write(action)
+    }
+
+    fn cli_description(&self) -> String {
+        if self.mock {
+            "mock (GM6BG0Q_MOCK=1)".to_owned()
+        } else {
+            self.cli.display().to_string()
+        }
+    }
+
+    fn is_mock(&self) -> bool {
+        self.mock
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::command::{Brightness, ChargeProfile, Mode, RgbColor};
+
+    fn assert_pkexec_write(action: Action, expected: &[&str]) {
+        let (program, arguments) = write_command(&action);
+        assert_eq!(program, Path::new(PKEXEC));
+        assert_eq!(arguments[0], INSTALLED_CLI);
+        assert_eq!(&arguments[1..], expected, "{action:?}");
+        assert!(!arguments.iter().any(|arg| arg.contains("sudo")));
+        assert!(!arguments[1..].iter().any(|arg| arg.contains("/bin/")));
+        assert!(!arguments.iter().any(|arg| arg.contains("sh -c")));
+        assert!(!arguments.iter().any(|arg| arg.contains(';')));
+    }
+
+    #[test]
+    fn writes_always_use_the_fixed_trusted_pair() {
+        assert_pkexec_write(Action::SetMode(Mode::Turbo), &["mode", "turbo"]);
+        assert_pkexec_write(Action::SetBoost(true), &["fan", "boost"]);
+        assert_pkexec_write(Action::SetBoost(false), &["fan", "auto"]);
+        assert_pkexec_write(
+            Action::SetBrightness(Brightness::new(3).unwrap()),
+            &["brightness", "3"],
+        );
+        assert_pkexec_write(
+            Action::SetBrightness(Brightness::new(0).unwrap()),
+            &["brightness", "0"],
+        );
+        assert_pkexec_write(
+            Action::SetRgb(RgbColor::new(0x22d3ee).unwrap()),
+            &["rgb", "22d3ee"],
+        );
+        assert_pkexec_write(
+            Action::SetCharge(ChargeProfile::Stationary),
+            &["charge", "stationary"],
+        );
+        assert_pkexec_write(Action::SetFnLock(false), &["fn-lock", "off"]);
+        assert_pkexec_write(Action::SetAcAutoBoot(true), &["ac-auto-boot", "on"]);
+        assert_pkexec_write(Action::SetUsbPowerShare(true), &["usb-powershare", "on"]);
+        assert_pkexec_write(Action::ResetTdp, &["reset-tdp"]);
+    }
+
+    #[test]
+    fn write_path_ignores_environment_and_sibling_resolution() {
+        // Reads may honour a development override, but the write argv stays
+        // anchored to the installed, trusted CLI.
+        let backend = CliBackend::new("/tmp/untrusted/gm6bg0q", false);
+        assert_eq!(backend.cli_path(), Path::new("/tmp/untrusted/gm6bg0q"));
+        let (program, arguments) = write_command(&Action::SetMode(Mode::Office));
+        assert_eq!(program, Path::new(PKEXEC));
+        assert_eq!(arguments, vec![INSTALLED_CLI, "mode", "office"]);
+        assert_ne!(backend.cli_path(), Path::new(&arguments[0]));
+    }
+
+    #[test]
+    fn mock_mode_never_spawns_a_process() {
+        let backend = CliBackend::new("/definitely/not/gm6bg0q", true);
+        let snapshot = backend.read_snapshot().unwrap();
+        assert_eq!(snapshot.status.ec_mode, Mode::Office);
+        assert_eq!(backend.cli_description(), "mock (GM6BG0Q_MOCK=1)");
+
+        backend
+            .apply(&Action::SetMode(Mode::Turbo))
+            .expect("mock apply");
+        backend
+            .apply(&Action::SetRgb(RgbColor::new(0x40c8e0).unwrap()))
+            .expect("mock apply");
+        backend
+            .apply(&Action::SetCharge(ChargeProfile::Balanced))
+            .expect("mock apply");
+    }
+
+    #[test]
+    fn old_cli_hint_is_actionable() {
+        let hinted = old_cli_hint(
+            "gpu",
+            "`gm6bg0q gpu` 失败（exit status: 1）：gm6bg0q [status|gpu|firmware|sensors]"
+                .to_owned(),
+        );
+        assert!(hinted.contains("旧版 CLI"));
+        assert!(hinted.contains("gpu"));
+        assert!(hinted.contains("升级"));
+    }
+
+    #[test]
+    fn usage_dumps_are_compacted_for_the_ui_and_check() {
+        let dump = "error: unrecognized subcommand 'boost'\n\nUsage: gm6bg0q [status|gpu|firmware|sensors]\n\nFor more information, try '--help'.\n";
+        let compact = compact_detail(dump);
+        assert_eq!(compact, "旧版命令行不接受这个子命令");
+        assert!(!compact.contains("Usage"));
+        let hinted = old_cli_hint("boost", dump.to_owned());
+        assert!(hinted.contains("旧版"));
+        assert!(!hinted.contains("For more information"));
+        assert!(!hinted.contains("Usage"));
+        assert!(hinted.chars().count() < 180);
+
+        let usage_only = compact_detail("Usage: gm6bg0q [status|gpu]");
+        assert_eq!(usage_only, "旧版命令行不接受这个子命令");
+
+        let invalid = compact_detail("error: invalid command 'rgb'\nUsage: gm6bg0q [status]");
+        assert_eq!(invalid, "旧版命令行不接受这个子命令");
+        assert!(!invalid.contains("invalid command"));
+    }
+
+    #[test]
+    fn unrelated_errors_are_not_relabelled() {
+        let error = "权限不足".to_owned();
+        assert_eq!(old_cli_hint("gpu", error.clone()), error);
+    }
+
+    #[test]
+    fn description_contains_the_resolved_path_for_reads() {
+        let backend = CliBackend::new("/tmp/fake-gm6bg0q", false);
+        assert_eq!(backend.cli_description(), "/tmp/fake-gm6bg0q");
+        assert_eq!(backend.cli_path(), Path::new("/tmp/fake-gm6bg0q"));
+        assert!(!backend.is_mock());
+    }
+
+    #[test]
+    fn default_constants_are_absolute() {
+        assert_eq!(DEFAULT_CLI, INSTALLED_CLI);
+        assert_eq!(PKEXEC, "/usr/bin/pkexec");
+    }
+}

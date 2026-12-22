@@ -1,0 +1,16 @@
+UEFI office (0)
+EC turbo
+mode_byte 16
+boost 0
+charge 0
+fn_lock 0
+brightness 0
+pl1 0
+pl2 0
+pl4 0
+cpu_fan_raw 60
+gpu_fan_raw 60
+manual_active 0
+mode_key 2
+usb_powershare 0
+ac_auto_boot 0

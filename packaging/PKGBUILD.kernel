@@ -1,0 +1,48 @@
+pkgname=gm6bg0q-experimental-linux
+pkgver=0.3.1
+pkgrel=1
+pkgdesc="Experimental MECHREVO GM6BG0Q EC driver, CLI and touchpad helpers"
+arch=('x86_64')
+license=('GPL-2.0-only')
+depends=('glibc' 'gcc-libs' 'kmod' 'systemd' 'e2fsprogs' 'linux=7.3.9.arch1-1')
+makedepends=('rust' 'gcc' 'cargo' 'make' 'linux-headers=7.3.9.arch1-1' 'python')
+conflicts=('gm6bg0q-experimental')
+options=('!strip' '!debug')
+
+prepare() {
+  mkdir -p "$srcdir/gm6bg0q/packaging"
+  cp -a "$startdir/../"{Cargo.toml,Cargo.lock,Makefile,src,tests,examples,linux.c,gm6_logic.rs,Kbuild,gm6bg0q-hotkey.service,dkms.conf,build-dkms,README.md} "$srcdir/gm6bg0q/"
+  cp -a "$startdir/60-gm6bg0q-touchpad.rules" \
+    "$startdir/gm6bg0q-touchpad-restore.service" \
+    "$srcdir/gm6bg0q/packaging/"
+}
+
+build() {
+  cd "$srcdir/gm6bg0q"
+  cargo build --locked --offline --release
+  make check
+  make module KDIR=/usr/lib/modules/7.3.9-arch1-1/build \
+    KERNEL_RUSTC="${KERNEL_RUSTC:-rustc}"
+  [[ "$(modinfo -F vermagic target/kmod/gm6bg0q.ko | awk '{print $1}')" == "7.3.9-arch1-1" ]]
+}
+
+package() {
+  cd "$srcdir/gm6bg0q"
+
+  install -Dm755 target/release/gm6bg0q "$pkgdir/usr/bin/gm6bg0q"
+
+  install -Dm644 target/kmod/gm6bg0q.ko \
+    "$pkgdir/usr/lib/modules/7.3.9-arch1-1/updates/gm6bg0q.ko"
+
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+  install -Dm644 gm6bg0q-hotkey.service \
+    "$pkgdir/usr/lib/systemd/system/gm6bg0q-hotkey.service"
+  sed -i 's|^ExecStart=/usr/local/bin/|ExecStart=/usr/bin/|' \
+    "$pkgdir/usr/lib/systemd/system/gm6bg0q-hotkey.service"
+
+  install -Dm644 packaging/gm6bg0q-touchpad-restore.service \
+    "$pkgdir/usr/lib/systemd/system/gm6bg0q-touchpad-restore.service"
+  install -Dm644 packaging/60-gm6bg0q-touchpad.rules \
+    "$pkgdir/usr/lib/udev/rules.d/99-gm6bg0q-touchpad.rules"
+}

@@ -1,0 +1,309 @@
+.app-window {
+  background-color: #0a1120;
+  color: #e7eefc;
+  font-family: sans-serif;
+  font-size: 14px;
+}
+
+.main-scroll {
+  background-color: #0a1120;
+}
+
+.app-title {
+  font-size: 26px;
+  font-weight: 800;
+  color: #f2f7ff;
+}
+
+.app-sub {
+  font-size: 12px;
+  color: #8fa3bf;
+}
+
+.saved-label {
+  font-size: 12px;
+  color: #9fb3d1;
+}
+
+.status-pill {
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  background-color: #142138;
+  border: 1px solid #26395a;
+  color: #9fb3d1;
+}
+
+.status-pill.status-ok {
+  color: #5eead4;
+  border-color: #1d6f68;
+  background-color: #0d2f2e;
+}
+
+.status-pill.status-busy {
+  color: #fcd34d;
+  border-color: #6b5220;
+  background-color: #2b230f;
+}
+
+.status-pill.status-error {
+  color: #fca5a5;
+  border-color: #7a2e2e;
+  background-color: #331418;
+}
+
+.error-banner {
+  background-color: #331418;
+  border: 1px solid #7a2e2e;
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.error-label {
+  color: #fecaca;
+  font-size: 13px;
+}
+
+.retry-btn {
+  background-image: none;
+  background-color: #fca5a5;
+  color: #3b0b0b;
+  border: none;
+  border-radius: 9px;
+  padding: 6px 14px;
+  font-weight: 700;
+}
+
+.retry-btn:hover {
+  background-color: #fecaca;
+}
+
+.card {
+  background-color: #101b2e;
+  border: 1px solid #1e2f4a;
+  border-radius: 16px;
+  padding: 16px;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #e7eefc;
+}
+
+.card-hint {
+  font-size: 12px;
+  color: #8296b4;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+}
+
+button:disabled {
+  opacity: 0.45;
+}
+
+.mode-btn,
+.choice-btn,
+.bright-btn,
+.toggle-btn {
+  background-color: #142138;
+  border: 1px solid #26395a;
+  border-radius: 10px;
+  color: #dbe7fb;
+  font-weight: 700;
+  padding: 9px 12px;
+}
+
+.mode-btn {
+  border-radius: 12px;
+  padding: 12px 10px;
+}
+
+.mode-btn:hover,
+.choice-btn:hover,
+.bright-btn:hover,
+.toggle-btn:hover {
+  background-color: #1a2b46;
+  border-color: #36517a;
+}
+
+.mode-btn.selected,
+.choice-btn.selected,
+.bright-btn.selected,
+.toggle-btn.selected {
+  background-color: #0f3d3a;
+  border-color: #2dd4bf;
+  color: #5eead4;
+}
+
+.seg-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: #e7eefc;
+}
+
+.seg-sub {
+  font-size: 11px;
+  color: #8fa3bf;
+}
+
+.mode-btn.selected .seg-title {
+  color: #5eead4;
+}
+
+.mode-btn.selected .seg-sub {
+  color: #99f6e4;
+}
+
+.mode-btn.pending,
+.choice-btn.pending,
+.bright-btn.pending,
+.toggle-btn.pending,
+.swatch.pending {
+  border-color: #fbbf24;
+}
+
+.stat-card {
+  padding: 16px 18px;
+}
+
+.stat-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: #5eead4;
+}
+
+.stat-tag {
+  font-size: 12px;
+  color: #7f95b5;
+}
+
+.temp-value {
+  font-size: 40px;
+  font-weight: 800;
+  color: #f2f7ff;
+}
+
+.fan-label {
+  font-size: 12px;
+  color: #8fa3bf;
+}
+
+.fan-value {
+  font-size: 13px;
+  font-weight: 700;
+  color: #b9cbe6;
+}
+
+progressbar.level-bar {
+  min-height: 8px;
+}
+
+progressbar.level-bar > trough {
+  min-height: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background-color: #1a2740;
+}
+
+progressbar.level-bar > trough > progress {
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: #2dd4bf;
+}
+
+progressbar.level-bar.fan-level > trough > progress {
+  background-color: #52779c;
+}
+
+.row-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #9fb3d1;
+  min-width: 84px;
+}
+
+.rgb-name {
+  font-size: 12px;
+  color: #9fb3d1;
+}
+
+.toggle-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e7eefc;
+}
+
+.toggle-desc {
+  font-size: 12px;
+  color: #8fa3bf;
+}
+
+separator.divider {
+  min-height: 1px;
+  background-color: #1e2f4a;
+}
+
+.swatch {
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 999px;
+  border: 2px solid #26395a;
+  background-image: none;
+  box-shadow: none;
+}
+
+.swatch:hover {
+  border-color: #9cc2e8;
+}
+
+.swatch-white {
+  background-color: #eef4ff;
+}
+
+.swatch-red {
+  background-color: #ff453a;
+}
+
+.swatch-orange {
+  background-color: #ff9f0a;
+}
+
+.swatch-green {
+  background-color: #32d74b;
+}
+
+.swatch-cyan {
+  background-color: #40c8e0;
+}
+
+.swatch-blue {
+  background-color: #3b82f6;
+}
+
+.swatch-purple {
+  background-color: #bf5af2;
+}
+
+.swatch.selected {
+  border-color: #f2f7ff;
+  box-shadow: 0 0 0 2px #2dd4bf;
+}
+
+scrollbar {
+  background-color: transparent;
+  border: none;
+}
+
+scrollbar slider {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: #2a3d5c;
+}

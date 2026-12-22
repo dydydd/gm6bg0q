@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=GM6BG0Q 控制中心
+Name[en]=GM6BG0Q Control Center
+GenericName=笔记本控制中心
+Comment=GM6BG0Q 蛟龙 16K：性能、风扇曲线、键盘灯效、电源与诊断
+Comment[en]=Performance, fan curves, lighting, power and diagnostics for the GM6BG0Q laptop
+Exec=/usr/bin/gm6bg0q-center-gpui
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=GM6BG0Q;蛟龙;control;center;fan;thermal;keyboard;rgb;power;diagnostics;
+StartupNotify=true
+StartupWMClass=gm6bg0q-center-gpui

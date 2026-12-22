@@ -1,0 +1,6 @@
+t=0.00s ac_online: yes
+dynamic_boost: Supported (gpus=1)
+nvidia_powerd: active=inactive unit_file=disabled load=loaded
+gpu[0] draw=12.35W limit=unknown default=115W max=140W util=43% temp=41°C
+boost_state: not_above_default（可用读数未超过默认值）
+note: 只读采样，不推断原因；未改服务、EC、固件，未生成负载

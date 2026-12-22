@@ -1,0 +1,33 @@
+pkgname=gm6bg0q-center
+pkgver=0.2.1
+pkgrel=1
+pkgdesc="蛟龙 16K 控制中心"
+arch=('x86_64')
+license=('GPL-2.0-only')
+depends=('gtk4' 'polkit' 'glibc' 'gcc-libs')
+optdepends=('gm6bg0q-experimental-linux: GM6BG0Q 预编译驱动与命令行' 'gm6bg0q-experimental: GM6BG0Q DKMS 驱动与命令行')
+makedepends=('cargo')
+options=('!debug')
+source=()
+sha256sums=()
+
+prepare() {
+  cd "$srcdir"
+  mkdir -p center
+  cp "$startdir"/../desktop/Cargo.toml "$startdir"/../desktop/Cargo.lock center/
+  cp -r "$startdir"/../desktop/src center/
+}
+
+build() {
+  cd "$srcdir/center"
+  export CARGO_PROFILE_RELEASE_DEBUG=0
+  cargo test --offline --locked --release
+  cargo build --offline --locked --release
+}
+
+package() {
+  install -Dm755 "$srcdir/center/target/release/gm6bg0q-center" \
+    "$pkgdir/usr/bin/gm6bg0q-center"
+  install -Dm644 "$startdir/io.github.gm6bg0q.Center.desktop" \
+    "$pkgdir/usr/share/applications/io.github.gm6bg0q.Center.desktop"
+}

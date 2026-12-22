@@ -1,0 +1,20 @@
+# Opt in by creating /etc/gm6bg0q/touchpad-restore, then enable if boot/wake
+# activation is wanted (for example: systemctl enable gm6bg0q-touchpad-restore.service).
+[Unit]
+Description=Restore GM6BG0Q touchpad state after boot and wake
+ConditionPathExists=/etc/gm6bg0q/touchpad-restore
+StartLimitIntervalSec=30
+StartLimitBurst=3
+After=systemd-udevd.service suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/gm6bg0q touchpad restore
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=20
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

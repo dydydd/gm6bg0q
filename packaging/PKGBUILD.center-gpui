@@ -1,0 +1,63 @@
+# Maintainer: GM6BG0Q contributors
+pkgname=gm6bg0q-center-gpui
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='GM6BG0Q 蛟龙 16K GPUI 控制中心：性能、风扇曲线、灯效、电源与诊断'
+arch=('x86_64')
+license=('GPL-3.0-only')
+url='https://github.com/dydydd/gm6bg0q'
+depends=(
+  'glibc'
+  'gcc-libs'
+  'fontconfig'
+  'freetype2'
+  'libglvnd'
+  'libx11'
+  'libxcb'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'wayland'
+  'xorg-server-xwayland'
+  'polkit'
+  'gm6bg0q-experimental-linux>=0.3.1'
+)
+makedepends=('rust' 'cargo')
+source=()
+sha256sums=()
+options=('!strip' '!debug' '!lto')
+
+# The source tree lives in the sibling desktop-gpui/ directory in the
+# repository. Flat staging layouts keep the files in $startdir itself.
+build() {
+  local srcdir="$startdir/../desktop-gpui"
+  [[ -d "$srcdir" ]] || srcdir="$startdir"
+  cd "$srcdir"
+  # makepkg overrides RUSTFLAGS; give cargo an encoded bfd linker flag.
+  if [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
+    export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-fuse-ld=bfd'
+  fi
+  # Cargo itself honours an externally provided CARGO_TARGET_DIR.
+  cargo build --release --offline --locked --manifest-path "$srcdir/Cargo.toml"
+}
+
+check() {
+  local srcdir="$startdir/../desktop-gpui"
+  [[ -d "$srcdir" ]] || srcdir="$startdir"
+  cd "$srcdir"
+  if [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
+    export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-fuse-ld=bfd'
+  fi
+  cargo test --offline --locked --manifest-path "$srcdir/Cargo.toml"
+}
+
+package() {
+  local srcdir="$startdir/../desktop-gpui"
+  [[ -d "$srcdir" ]] || srcdir="$startdir"
+  local targetdir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  install -Dm755 "$targetdir/release/gm6bg0q-center-gpui" \
+    "$pkgdir/usr/bin/gm6bg0q-center-gpui"
+  install -Dm644 "$startdir/io.github.gm6bg0q.Center.GPUI.desktop" \
+    "$pkgdir/usr/share/applications/io.github.gm6bg0q.Center.GPUI.desktop"
+  install -Dm644 "$srcdir/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

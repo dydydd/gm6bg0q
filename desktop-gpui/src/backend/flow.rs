@@ -1,0 +1,713 @@
+//! UI-independent write state machine.
+//!
+//! A request only stages an action. A second explicit confirmation moves it to
+//! `Pending`; while pending, every new request and refresh is rejected. After
+//! the command finishes the controller always reads a fresh snapshot, including
+//! when the command failed, so the UI can show the real post-write state.
+
+use super::{Backend, Snapshot, command::Action};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WritePhase {
+    Idle,
+    Confirming {
+        action: Action,
+    },
+    Pending {
+        action: Action,
+    },
+    Success {
+        action: Action,
+        message: String,
+    },
+    /// The command returned success but the mandatory fresh read failed. The
+    /// result must never be presented as a verified success.
+    Unverified {
+        action: Action,
+        message: String,
+        error: String,
+    },
+    /// The command returned success and the fresh read succeeded, but the real
+    /// value does not match the requested target.
+    Mismatch {
+        action: Action,
+        expected: String,
+        actual: String,
+    },
+    Failure {
+        action: Action,
+        error: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackCheck {
+    Matched,
+    WriteOnly,
+}
+
+impl WritePhase {
+    #[cfg(test)]
+    pub const fn action(&self) -> Option<Action> {
+        match self {
+            Self::Idle => None,
+            Self::Confirming { action }
+            | Self::Pending { action }
+            | Self::Success { action, .. }
+            | Self::Unverified { action, .. }
+            | Self::Mismatch { action, .. }
+            | Self::Failure { action, .. } => Some(*action),
+        }
+    }
+
+    pub const fn is_confirming(&self) -> bool {
+        matches!(self, Self::Confirming { .. })
+    }
+
+    #[cfg(test)]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
+    /// Controls other than the confirmation surface are disabled in these
+    /// phases. Success/failure remain interactive so the user can dismiss or
+    /// start the next explicit action.
+    pub const fn controls_locked(&self) -> bool {
+        matches!(self, Self::Confirming { .. } | Self::Pending { .. })
+    }
+
+    pub const fn can_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle
+                | Self::Success { .. }
+                | Self::Unverified { .. }
+                | Self::Mismatch { .. }
+                | Self::Failure { .. }
+        )
+    }
+}
+
+/// Verify a successful write against the fresh snapshot. RGB has no reliable
+/// device readback, so it is deliberately write-only; every other target is
+/// compared with the real post-write value.
+fn verify_readback(action: Action, snapshot: &Snapshot) -> Result<ReadbackCheck, (String, String)> {
+    let mismatch = |expected: String, actual: String| Err((expected, actual));
+    match action {
+        Action::SetMode(expected) => {
+            let actual = snapshot.status.ec_mode;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("EC 档位「{}」", expected.label()),
+                    format!("EC 档位「{}」", actual.label()),
+                )
+            }
+        }
+        Action::SetBoost(expected) => {
+            let actual = snapshot.status.boost;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    if expected {
+                        "风扇 Boost"
+                    } else {
+                        "风扇自动"
+                    }
+                    .to_owned(),
+                    if actual {
+                        "风扇 Boost"
+                    } else {
+                        "风扇自动"
+                    }
+                    .to_owned(),
+                )
+            }
+        }
+        Action::SetBrightness(expected) => {
+            let actual = snapshot.status.brightness;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("亮度 {} 级", expected.get()),
+                    format!("亮度 {} 级", actual.get()),
+                )
+            }
+        }
+        Action::SetRgb(_) => Ok(ReadbackCheck::WriteOnly),
+        Action::SetCharge(expected) => {
+            let actual = snapshot.status.charge;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("充电策略「{}」", expected.label()),
+                    format!("充电策略「{}」", actual.label()),
+                )
+            }
+        }
+        Action::SetFnLock(expected) => {
+            let actual = snapshot.status.fn_lock;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("Fn 锁 {}", on_off(expected)),
+                    format!("Fn 锁 {}", on_off(actual)),
+                )
+            }
+        }
+        Action::SetAcAutoBoot(expected) => {
+            let actual = snapshot.status.ac_auto_boot;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("插电自动开机 {}", on_off(expected)),
+                    format!("插电自动开机 {}", on_off(actual)),
+                )
+            }
+        }
+        Action::SetUsbPowerShare(expected) => {
+            let actual = snapshot.status.usb_powershare;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("USB 关机供电 {}", on_off(expected)),
+                    format!("USB 关机供电 {}", on_off(actual)),
+                )
+            }
+        }
+        Action::ResetTdp => {
+            let actual = &snapshot.status;
+            if actual.pl1 == 0 && actual.pl2 == 0 && actual.pl4 == 0 {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    "PL1 / PL2 / PL4 均为 0".to_owned(),
+                    format!(
+                        "PL1 {} W / PL2 {} W / PL4 {} W",
+                        actual.pl1, actual.pl2, actual.pl4
+                    ),
+                )
+            }
+        }
+    }
+}
+
+const fn on_off(value: bool) -> &'static str {
+    if value { "开启" } else { "关闭" }
+}
+
+pub struct ControlCenter<B: Backend> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    backend: B,
+    snapshot: Option<Snapshot>,
+    /// A write may only start from a snapshot read successfully in this
+    /// session. A failed refresh marks the old snapshot stale.
+    snapshot_fresh: bool,
+    phase: WritePhase,
+    last_error: Option<String>,
+}
+
+impl<B: Backend> ControlCenter<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            snapshot: None,
+            snapshot_fresh: false,
+            phase: WritePhase::Idle,
+            last_error: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn phase(&self) -> &WritePhase {
+        &self.phase
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Read-only refresh. It never writes at startup or on refresh.
+    #[cfg(test)]
+    pub fn refresh(&mut self) -> Result<(), String> {
+        if self.phase.controls_locked() {
+            return Err("已有写入等待确认或正在执行，暂时不能刷新".to_owned());
+        }
+        match self.backend.read_snapshot() {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.snapshot_fresh = true;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.snapshot_fresh = false;
+                self.last_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Apply an asynchronous read result without touching the write phase.
+    pub fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
+        if self.phase.controls_locked() {
+            return;
+        }
+        match result {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.snapshot_fresh = true;
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.snapshot_fresh = false;
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    /// First explicit user action: stage the write and show its confirmation.
+    pub fn request(&mut self, action: Action) -> Result<(), String> {
+        if !self.phase.can_request() {
+            return Err("已有写入等待确认或正在执行；请先完成或取消当前操作".to_owned());
+        }
+        if !self.snapshot_fresh || self.snapshot.is_none() {
+            return Err("没有可用的最新状态快照，已阻止写入；请先成功刷新后再试".to_owned());
+        }
+        self.phase = WritePhase::Confirming { action };
+        Ok(())
+    }
+
+    /// Second explicit user action: move the staged action to pending and hand
+    /// it to the caller for execution. This method itself never writes.
+    pub fn confirm(&mut self) -> Result<Action, String> {
+        let action = match &self.phase {
+            WritePhase::Confirming { action } => *action,
+            _ => return Err("没有待确认的写入".to_owned()),
+        };
+        if !self.snapshot_fresh || self.snapshot.is_none() {
+            self.phase = WritePhase::Idle;
+            return Err("状态快照已过期，已取消这次写入；请重新刷新并再次确认".to_owned());
+        }
+        self.phase = WritePhase::Pending { action };
+        Ok(action)
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        if self.phase.is_confirming() {
+            self.phase = WritePhase::Idle;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_status(&mut self) {
+        if matches!(
+            self.phase,
+            WritePhase::Success { .. }
+                | WritePhase::Unverified { .. }
+                | WritePhase::Mismatch { .. }
+                | WritePhase::Failure { .. }
+        ) {
+            self.phase = WritePhase::Idle;
+        }
+    }
+
+    /// Finish a pending write with both results. The snapshot read always
+    /// happens after the command, including on failure; this is the
+    /// refresh-after-write guarantee.
+    pub fn complete(
+        &mut self,
+        write_result: Result<String, String>,
+        read_result: Result<Snapshot, String>,
+    ) {
+        let action = match self.phase {
+            WritePhase::Pending { action } => action,
+            _ => return,
+        };
+
+        match (write_result, read_result) {
+            (Ok(message), Ok(snapshot)) => match verify_readback(action, &snapshot) {
+                Ok(ReadbackCheck::Matched | ReadbackCheck::WriteOnly) => {
+                    self.snapshot = Some(snapshot);
+                    self.snapshot_fresh = true;
+                    self.last_error = None;
+                    self.phase = WritePhase::Success { action, message };
+                }
+                Err((expected, actual)) => {
+                    self.snapshot = Some(snapshot);
+                    self.snapshot_fresh = true;
+                    let detail = format!("回读不匹配：期望 {expected}，实际 {actual}");
+                    self.last_error = Some(detail);
+                    self.phase = WritePhase::Mismatch {
+                        action,
+                        expected,
+                        actual,
+                    };
+                }
+            },
+            (Ok(message), Err(error)) => {
+                self.snapshot_fresh = false;
+                let detail = format!(
+                    "命令已返回成功，但刷新状态失败，结果未验证：{error}。没有自动重试写入。"
+                );
+                self.last_error = Some(detail.clone());
+                self.phase = WritePhase::Unverified {
+                    action,
+                    message,
+                    error: detail,
+                };
+            }
+            (Err(error), Ok(snapshot)) => {
+                self.snapshot = Some(snapshot);
+                self.snapshot_fresh = true;
+                self.last_error = Some(error.clone());
+                self.phase = WritePhase::Failure { action, error };
+            }
+            (Err(error), Err(read_error)) => {
+                self.snapshot_fresh = false;
+                self.last_error = Some(format!("{error}；随后刷新状态失败：{read_error}"));
+                self.phase = WritePhase::Failure { action, error };
+            }
+        }
+    }
+
+    /// Synchronous completion path used by unit tests and by non-UI callers.
+    #[cfg(test)]
+    pub fn execute_pending(&mut self) -> Result<(), String> {
+        let action = match self.phase {
+            WritePhase::Pending { action } => action,
+            _ => return Err("没有正在执行的写入".to_owned()),
+        };
+        let write_result = self.backend.apply(&action);
+        let read_result = self.backend.read_snapshot();
+        self.complete(write_result, read_result);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::backend::{
+        command::{Brightness, ChargeProfile, Mode, RgbColor},
+        mock::{MockBackend, MockCall, mock_snapshot},
+    };
+
+    fn center() -> (Arc<MockBackend>, ControlCenter<Arc<MockBackend>>) {
+        let backend = Arc::new(MockBackend::new());
+        let mut center = ControlCenter::new(backend.clone());
+        center.refresh().expect("initial read");
+        (backend, center)
+    }
+
+    #[test]
+    fn request_does_not_write_until_confirmed() {
+        let (backend, mut center) = center();
+        assert_eq!(backend.read_count(), 1);
+        assert_eq!(backend.write_count(), 0);
+
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        assert!(center.phase().is_confirming());
+        assert_eq!(backend.write_count(), 0);
+        assert_eq!(center.snapshot().unwrap().status.ec_mode, Mode::Office);
+
+        assert_eq!(center.confirm().unwrap(), Action::SetMode(Mode::Turbo));
+        assert!(center.phase().is_pending());
+        assert_eq!(backend.write_count(), 0);
+
+        center.execute_pending().unwrap();
+        assert_eq!(backend.write_count(), 1);
+        assert_eq!(backend.read_count(), 2);
+        assert_eq!(center.snapshot().unwrap().status.ec_mode, Mode::Turbo);
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
+    }
+
+    #[test]
+    fn confirmation_gates_every_write_and_cancel_is_safe() {
+        let (backend, mut center) = center();
+        assert!(center.confirm().is_err());
+
+        center
+            .request(Action::SetBrightness(Brightness::new(0).unwrap()))
+            .unwrap();
+        assert!(center.phase().is_confirming());
+        assert!(center.cancel());
+        assert_eq!(center.phase(), &WritePhase::Idle);
+        assert_eq!(backend.write_count(), 0);
+
+        center
+            .request(Action::SetRgb(RgbColor::new(0xff8000).unwrap()))
+            .unwrap();
+        assert!(center.request(Action::SetMode(Mode::Turbo)).is_err());
+        assert_eq!(backend.write_count(), 0);
+        assert!(center.confirm().is_ok());
+        assert!(center.phase().is_pending());
+        assert!(!center.cancel(), "a pending write cannot be cancelled");
+        center.execute_pending().unwrap();
+        assert_eq!(backend.write_count(), 1);
+    }
+
+    #[test]
+    fn pending_requests_are_serialized() {
+        let (backend, mut center) = center();
+        center.request(Action::SetBoost(true)).unwrap();
+        center.confirm().unwrap();
+        assert!(center.request(Action::SetMode(Mode::Office)).is_err());
+        assert!(center.refresh().is_err());
+        assert_eq!(backend.write_count(), 0);
+        assert!(!center.cancel());
+
+        center.execute_pending().unwrap();
+        assert_eq!(backend.write_count(), 1);
+        assert!(center.request(Action::SetMode(Mode::Office)).is_ok());
+    }
+
+    #[test]
+    fn failed_command_is_reported_and_still_refreshes() {
+        let backend = Arc::new(MockBackend::new().with_fail_next_write("模拟写入失败"));
+        let mut center = ControlCenter::new(backend.clone());
+        center.refresh().unwrap();
+        let before = center.snapshot().unwrap().status.ec_mode;
+
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+
+        assert_eq!(center.snapshot().unwrap().status.ec_mode, before);
+        assert_eq!(center.last_error(), Some("模拟写入失败"));
+        assert_eq!(
+            center.phase(),
+            &WritePhase::Failure {
+                action: Action::SetMode(Mode::Turbo),
+                error: "模拟写入失败".to_owned(),
+            }
+        );
+        assert_eq!(backend.read_count(), 2);
+        assert_eq!(backend.write_count(), 1);
+        assert_eq!(
+            backend.calls(),
+            vec![
+                MockCall::Read,
+                MockCall::Write(Action::SetMode(Mode::Turbo)),
+                MockCall::Read
+            ]
+        );
+    }
+
+    #[test]
+    fn success_can_be_dismissed_then_next_write_is_allowed() {
+        let (_backend, mut center) = center();
+        center.request(Action::ResetTdp).unwrap();
+        assert!(center.phase().action().unwrap().destructive());
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
+        center.clear_status();
+        assert_eq!(center.phase(), &WritePhase::Idle);
+        assert!(center.request(Action::SetMode(Mode::Office)).is_ok());
+    }
+
+    #[test]
+    fn refresh_is_read_only() {
+        let (backend, mut center) = center();
+        center.refresh().unwrap();
+        assert_eq!(backend.read_count(), 2);
+        assert_eq!(backend.write_count(), 0);
+    }
+
+    #[test]
+    fn write_failure_and_read_failure_are_both_visible() {
+        let backend = Arc::new(MockBackend::new().with_fail_next_write("命令失败"));
+        let mut center = ControlCenter::new(backend);
+        center.refresh().unwrap();
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        center.confirm().unwrap();
+        center.complete(Err("命令失败".to_owned()), Err("读取失败".to_owned()));
+        assert_eq!(
+            center.last_error(),
+            Some("命令失败；随后刷新状态失败：读取失败")
+        );
+        assert!(matches!(center.phase(), WritePhase::Failure { .. }));
+    }
+    #[test]
+    fn write_success_with_read_failure_is_unverified_never_success() {
+        let (backend, mut center) = center();
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        center.confirm().unwrap();
+        center.complete(Ok("已提交".to_owned()), Err("刷新失败".to_owned()));
+
+        assert!(matches!(center.phase(), WritePhase::Unverified { .. }));
+        assert!(!matches!(center.phase(), WritePhase::Success { .. }));
+        assert!(center.last_error().unwrap().contains("未验证"));
+        assert!(center.last_error().unwrap().contains("没有自动重试"));
+        assert_eq!(backend.write_count(), 0);
+        assert!(
+            center.request(Action::SetMode(Mode::Office)).is_err(),
+            "a stale snapshot must block the next write"
+        );
+    }
+
+    #[test]
+    fn readback_mismatch_reports_expected_and_actual_values() {
+        let (backend, mut center) = center();
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        center.confirm().unwrap();
+        // The command says success but the fresh snapshot still says Office.
+        let stale = backend.snapshot();
+        center.complete(Ok("已提交".to_owned()), Ok(stale));
+
+        match center.phase() {
+            WritePhase::Mismatch {
+                action,
+                expected,
+                actual,
+            } => {
+                assert_eq!(*action, Action::SetMode(Mode::Turbo));
+                assert!(expected.contains("狂暴"));
+                assert!(actual.contains("办公"));
+            }
+            other => panic!("expected mismatch, got {other:?}"),
+        }
+        assert_eq!(center.snapshot().unwrap().status.ec_mode, Mode::Office);
+        assert!(center.last_error().unwrap().contains("回读不匹配"));
+        assert!(center.request(Action::SetMode(Mode::Balance)).is_ok());
+    }
+
+    #[test]
+    fn reset_tdp_requires_all_three_limits_to_be_zero() {
+        let mut snapshot = mock_snapshot();
+        snapshot.status.pl1 = 0;
+        snapshot.status.pl2 = 0;
+        snapshot.status.pl4 = 1;
+        let (mut center, backend) = {
+            let backend = Arc::new(MockBackend::new());
+            let mut center = ControlCenter::new(backend.clone());
+            center.refresh().unwrap();
+            (center, backend)
+        };
+        center.request(Action::ResetTdp).unwrap();
+        center.confirm().unwrap();
+        center.complete(Ok("已提交".to_owned()), Ok(snapshot));
+        assert!(matches!(center.phase(), WritePhase::Mismatch { .. }));
+
+        let mut zero = mock_snapshot();
+        zero.status.pl1 = 0;
+        zero.status.pl2 = 0;
+        zero.status.pl4 = 0;
+        center.clear_status();
+        center.request(Action::ResetTdp).unwrap();
+        center.confirm().unwrap();
+        center.complete(Ok("已提交".to_owned()), Ok(zero));
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
+        assert_eq!(backend.write_count(), 0);
+    }
+
+    #[test]
+    fn every_target_succeeds_with_the_mock_updated_state() {
+        let actions = [
+            Action::SetMode(Mode::Turbo),
+            Action::SetBoost(true),
+            Action::SetBoost(false),
+            Action::SetBrightness(Brightness::new(4).unwrap()),
+            Action::SetRgb(RgbColor::new(0xff8000).unwrap()),
+            Action::SetCharge(ChargeProfile::Stationary),
+            Action::SetFnLock(true),
+            Action::SetAcAutoBoot(true),
+            Action::SetUsbPowerShare(true),
+            Action::ResetTdp,
+        ];
+        for action in actions {
+            let (backend, mut center) = center();
+            center.request(action).unwrap();
+            center.confirm().unwrap();
+            center.execute_pending().unwrap();
+            assert!(
+                matches!(center.phase(), WritePhase::Success { .. }),
+                "{action:?} should verify, got {:?}",
+                center.phase()
+            );
+            let snapshot = center.snapshot().unwrap();
+            match action {
+                Action::SetMode(mode) => assert_eq!(snapshot.status.ec_mode, mode),
+                Action::SetBoost(enabled) => assert_eq!(snapshot.status.boost, enabled),
+                Action::SetBrightness(level) => assert_eq!(snapshot.status.brightness, level),
+                Action::SetRgb(rgb) => assert_eq!(snapshot.status.rgb, Some(rgb)),
+                Action::SetCharge(profile) => assert_eq!(snapshot.status.charge, profile),
+                Action::SetFnLock(enabled) => assert_eq!(snapshot.status.fn_lock, enabled),
+                Action::SetAcAutoBoot(enabled) => assert_eq!(snapshot.status.ac_auto_boot, enabled),
+                Action::SetUsbPowerShare(enabled) => {
+                    assert_eq!(snapshot.status.usb_powershare, enabled)
+                }
+                Action::ResetTdp => {
+                    assert_eq!(
+                        (
+                            snapshot.status.pl1,
+                            snapshot.status.pl2,
+                            snapshot.status.pl4
+                        ),
+                        (0, 0, 0)
+                    )
+                }
+            }
+            assert_eq!(backend.write_count(), 1);
+        }
+    }
+
+    #[test]
+    fn no_initial_snapshot_blocks_a_real_write() {
+        let backend = Arc::new(MockBackend::new());
+        let mut center = ControlCenter::new(backend);
+        let error = center
+            .request(Action::SetMode(Mode::Turbo))
+            .expect_err("no snapshot must block the request");
+        assert!(error.contains("阻止写入"));
+        assert_eq!(center.phase(), &WritePhase::Idle);
+    }
+
+    #[test]
+    fn failed_refresh_marks_the_snapshot_stale_and_blocks_writes() {
+        let backend = Arc::new(MockBackend::new().with_fail_next_read("模拟读取失败"));
+        let mut center = ControlCenter::new(backend);
+        assert!(center.refresh().is_err());
+        assert!(center.snapshot().is_none());
+        assert!(center.request(Action::SetMode(Mode::Turbo)).is_err());
+
+        center.refresh().unwrap();
+        center.request(Action::SetMode(Mode::Turbo)).unwrap();
+        center.cancel();
+        center.apply_snapshot(Err("刷新失败".to_owned()));
+        assert!(center.snapshot().is_some(), "old values may still be shown");
+        let error = center
+            .request(Action::SetMode(Mode::Office))
+            .expect_err("stale data must block writes");
+        assert!(error.contains("最新状态快照"));
+    }
+
+    #[test]
+    fn refresh_failure_after_successful_write_never_retries_or_claims_success() {
+        let backend = Arc::new(MockBackend::new());
+        let mut center = ControlCenter::new(backend);
+        center.refresh().unwrap();
+        center.request(Action::SetBoost(true)).unwrap();
+        center.confirm().unwrap();
+        center.complete(Ok("已提交".to_owned()), Err("读取失败".to_owned()));
+        assert_eq!(center.phase().action(), Some(Action::SetBoost(true)));
+        assert!(matches!(center.phase(), WritePhase::Unverified { .. }));
+        assert_eq!(center.snapshot().unwrap().status.boost, false);
+        assert!(center.request(Action::SetBoost(false)).is_err());
+    }
+}

@@ -1,0 +1,2 @@
+# Opt-in: /etc/gm6bg0q/touchpad-restore must exist before this rule triggers.
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TEST=="/etc/gm6bg0q/touchpad-restore", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gm6bg0q-touchpad-restore.service"

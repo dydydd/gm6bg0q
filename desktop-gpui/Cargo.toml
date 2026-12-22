@@ -1,0 +1,11 @@
+[package]
+name = "gm6bg0q-center-gpui"
+version = "0.2.0"
+edition = "2024"
+publish = false
+repository = "https://github.com/dydydd/gm6bg0q"
+description = "GM6BG0Q 蛟龙 16K GPUI 控制中心"
+license = "GPL-3.0-only"
+
+[dependencies]
+gpui-kit = "=0.13.0"

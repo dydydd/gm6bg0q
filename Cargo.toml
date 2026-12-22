@@ -1,0 +1,10 @@
+[package]
+name = "gm6bg0q"
+version = "0.3.1"
+edition = "2024"
+publish = false
+repository = "https://github.com/dydydd/gm6bg0q"
+license = "GPL-2.0-only"
+
+[lib]
+path = "src/lib.rs"
