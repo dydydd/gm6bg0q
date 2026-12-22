@@ -35,9 +35,13 @@ jobs:
         run: |
           for file in packaging/PKGBUILD*; do bash -n "$file"; done
           sh -n build-dkms
-          target/release/gm6bg0q curve '0:30,55/50:45,75/70:80,85/80:100' '0:30,50/45:50,70/65:80,80/75:100'
+          # The curve command checks the laptop's DMI even for offline previews.
+          target/release/gm6bg0q --help > "$RUNNER_TEMP/cli-help"
+          grep -F 'gm6bg0q curve CPU GPU' "$RUNNER_TEMP/cli-help"
+          cargo test --offline --locked --release --test mux_cli
           mkdir dist
           cp target/release/gm6bg0q LICENSE README.md NOTICE.md dist/
+          git archive --format=tar.gz --prefix=gm6bg0q/ -o dist/source.tar.gz HEAD
           printf '%s\n' "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" >dist/SOURCE
           tar -C dist -czf gm6bg0q-cli-linux-x86_64.tar.gz .
           sha256sum gm6bg0q-cli-linux-x86_64.tar.gz > SHA256SUMS
