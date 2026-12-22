@@ -47,11 +47,12 @@ cargo run --offline --locked --example check_profiles -- office.efivar balance.e
 ### Arch Linux 实验包
 
 在 `packaging/` 目录选择一种构建方式。两种包提供相同的 `/usr/bin/gm6bg0q` 和
-服务单元。不要同时安装。安装时不会加载模块或启用服务。
+服务单元。滚动更新的系统优先选择 **DKMS**。两者互斥，均提供带版本号的
+`gm6bg0q-cli`，可满足新版 GPUI 控制台的依赖。安装时不会加载模块或启用服务。
 
 - `makepkg -p PKGBUILD.kernel` 构建固定内核版本的预编译包，要求
   `linux=7.3.9.arch1-1` 和对应头文件。构建时可用 `KERNEL_RUSTC` 指向匹配的编译器。
-  包的精确版本依赖可能阻止内核升级。升级前需移除该实验包或同步重建。
+  包的精确版本依赖会阻止升级到其他内核，不能只去掉依赖或强行跳过检查。
 - `makepkg` 构建 DKMS 源码包。DKMS 在安装和升级时使用的 rustc 必须匹配目标内核。
   本机默认 rustup 的 1.99.1 会触发 E0514，隔离构建已使用 Arch 1.100.1。
   单独把路径设置给 makepkg 不会改变随后系统 DKMS 钩子的执行环境。
@@ -67,6 +68,29 @@ DKMS 的 `build-dkms` 会读取目标头文件的 `.config` 和 `include/config/
 命名为 `rust.zst`，用 `makepkg -p PKGBUILD.rust` 校验哈希并生成独立编译器包。
 它不会替换 rustup。内核升级前还需核对新头文件需要的编译器和内核接口。
 版本变化时须准备匹配的工具链，保留可用的旧内核和包。构建不会自动下载编译器。
+
+#### 从固定内核包迁移到 DKMS
+
+先保存当前的内核、头文件、预编译驱动包和启动配置。核对当前内核与目标内核的
+`CONFIG_RUSTC_VERSION_TEXT`。如果两者都使用上面的 Arch 编译器，且系统使用
+rustup，可将独立编译器包与 DKMS 包放在同一目录一次安装。以下示例适用于
+旧包 `gm6bg0q-experimental-linux` 与两份包文件都已核对的情况。
+
+```sh
+sudo pacman -U ./gm6bg0q-rust-1.100.1-1-x86_64.pkg.tar.zst ./gm6bg0q-experimental-0.3.1-2-x86_64.pkg.tar.zst
+dkms status -m gm6bg0q -k "$(uname -r)"
+modinfo -k "$(uname -r)" -n gm6bg0q
+```
+
+允许 pacman 在同一事务中替换旧驱动包，无需事先卸载或热切换。确认当前内核
+显示 `installed`，且模块路径在 `updates/dkms` 下，再执行 `sudo pacman -Syu`。
+若 pacman 列出了其他意外移除项，请取消事务。若已安装依赖固定驱动包的旧 GPUI 包，
+还需在同一事务中升级该控制台的打包版本。
+
+升级完成后，从 `/usr/lib/modules/*/pkgbase` 中找到内容为 `linux` 的目录。
+使用该目录名作为目标版本，运行 `dkms status` 和 `modinfo -k 目标版本 -F vermagic gm6bg0q`。
+此时 `uname -r` 仍为运行中的旧内核。检查目标版本的 DKMS 安装状态、模块版本、
+显卡驱动以及启动镜像生成日志。若任一环节失败，先修复或恢复匹配的旧包，再重启。
 
 ### 图形控制中心
 

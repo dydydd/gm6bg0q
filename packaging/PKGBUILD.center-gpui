@@ -1,7 +1,7 @@
 # Maintainer: GM6BG0Q contributors
 pkgname=gm6bg0q-center-gpui
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc='GM6BG0Q 蛟龙 16K GPUI 控制中心：性能、风扇曲线、灯效、电源与诊断'
 arch=('x86_64')
 license=('GPL-3.0-only')
@@ -19,7 +19,7 @@ depends=(
   'wayland'
   'xorg-server-xwayland'
   'polkit'
-  'gm6bg0q-experimental-linux>=0.3.1'
+  'gm6bg0q-cli>=0.3.1'
 )
 makedepends=('rust' 'cargo')
 source=()
