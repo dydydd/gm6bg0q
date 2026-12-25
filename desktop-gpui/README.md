@@ -22,7 +22,7 @@ packaging/                    # 与 desktop-gpui/ 平级
 
 ## 构建
 
-使用 Rust 1.100.1，Linux 需要 XKB、XCB、Wayland、FreeType、Fontconfig 和 Vulkan 的开发文件。完整依赖见 [CI](../.github/workflows/ci.yml)。首次构建需下载 Cargo.lock 中锁定的依赖。以下命令从仓库根目录开始。
+使用 Rust 1.101.0，Linux 需要 XKB、XCB、Wayland、FreeType、Fontconfig 和 Vulkan 的开发文件。完整依赖见 [CI](../.github/workflows/ci.yml)。首次构建需下载 Cargo.lock 中锁定的依赖。以下命令从仓库根目录开始。
 
 ```sh
 cd desktop-gpui

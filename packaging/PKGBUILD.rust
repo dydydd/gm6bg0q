@@ -1,5 +1,5 @@
 pkgname=gm6bg0q-rust
-pkgver=1.100.1
+pkgver=1.101.0
 pkgrel=1
 pkgdesc="本地私有 Rust 编译器"
 arch=('x86_64')
@@ -8,7 +8,7 @@ depends=('gcc' 'glibc' 'llvm-libs' 'zlib')
 options=('!strip' '!debug')
 source=('rust.zst')
 noextract=('rust.zst')
-sha256sums=('dbd3f7e023415feb3ab2863755ba02330cfc64b96d870b187d91f3728665569c')
+sha256sums=('734c542f2b37b68ea7e22c56d5ca1164703b1984e107fec45eedca1ed341b931')
 
 package() {
   local opt="$pkgdir/opt/gm6bg0q/rust/$pkgver"

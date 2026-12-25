@@ -23,7 +23,7 @@ Rust Edition 2024 同时用于用户态、内核逻辑和测试。内核部分�
 
 在本目录运行。命令行和内核核心无第三方 Cargo 依赖，使用支持 Edition 2024、let chains 和
 `File::try_lock` 的工具链。本机用户态使用 rustc 1.99.1。内核构建用
-`CONFIG_RUST=y` 的 7.3.9-arch1-1 头文件和与其配置完全匹配的 Arch rustc 1.100.1。
+`CONFIG_RUST=y` 的 7.3.9-arch1-1 头文件和与其配置完全匹配的 Arch rustc 1.101.0。
 
 ```sh
 make check
@@ -54,7 +54,7 @@ cargo run --offline --locked --example check_profiles -- office.efivar balance.e
   `linux=7.3.9.arch1-1` 和对应头文件。构建时可用 `KERNEL_RUSTC` 指向匹配的编译器。
   包的精确版本依赖会阻止升级到其他内核，不能只去掉依赖或强行跳过检查。
 - `makepkg` 构建 DKMS 源码包。DKMS 在安装和升级时使用的 rustc 必须匹配目标内核。
-  本机默认 rustup 的 1.99.1 会触发 E0514，隔离构建已使用 Arch 1.100.1。
+  本机默认 rustup 的 1.99.1 会触发 E0514，隔离构建已使用 Arch 1.101.0。
   单独把路径设置给 makepkg 不会改变随后系统 DKMS 钩子的执行环境。
 
 DKMS 的 `build-dkms` 会读取目标头文件的 `.config` 和 `include/config/kernel.release`。
@@ -64,7 +64,7 @@ DKMS 的 `build-dkms` 会读取目标头文件的 `.config` 和 `include/config/
 符号及模块目标内核。调试构建可显式传入可信的绝对路径 `KERNEL_RUSTC`。
 系统 DKMS 使用的工具链必须由 root 管理，不要指向用户目录。
 
-本机内核使用 Arch 的 rust 1:1.100.1-2。可将该官方包放在临时配方目录，
+本机内核使用 Arch 的 rust 1:1.101.0-1。可将该官方包放在临时配方目录，
 命名为 `rust.zst`，用 `makepkg -p PKGBUILD.rust` 校验哈希并生成独立编译器包。
 它不会替换 rustup。内核升级前还需核对新头文件需要的编译器和内核接口。
 版本变化时须准备匹配的工具链，保留可用的旧内核和包。构建不会自动下载编译器。
@@ -77,7 +77,7 @@ rustup，可将独立编译器包与 DKMS 包放在同一目录一次安装。�
 旧包 `gm6bg0q-experimental-linux` 与两份包文件都已核对的情况。
 
 ```sh
-sudo pacman -U ./gm6bg0q-rust-1.100.1-1-x86_64.pkg.tar.zst ./gm6bg0q-experimental-0.3.1-2-x86_64.pkg.tar.zst
+sudo pacman -U ./gm6bg0q-rust-1.101.0-1-x86_64.pkg.tar.zst ./gm6bg0q-experimental-0.3.1-2-x86_64.pkg.tar.zst
 dkms status -m gm6bg0q -k "$(uname -r)"
 modinfo -k "$(uname -r)" -n gm6bg0q
 ```

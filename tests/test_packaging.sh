@@ -25,6 +25,11 @@ for file in PKGBUILD PKGBUILD.kernel; do
     [[ $(vercmp "$version" "$minimum") -ge 0 ]] || fail "$file provides an outdated CLI"
 done
 
+rust_version=$(meta PKGBUILD.rust pkgver)
+[[ $rust_version == 1.101.0 ]] || fail 'Rust helper must match the current Arch kernel compiler'
+grep -Fxq "sha256sums=('734c542f2b37b68ea7e22c56d5ca1164703b1984e107fec45eedca1ed341b931')" packaging/PKGBUILD.rust ||
+    fail 'Rust helper checksum does not match the pinned Arch package'
+
 deps=$(meta PKGBUILD depends)
 for package in dkms linux-headers; do
     grep -Fxq "$package" <<< "$deps" || fail "DKMS requires $package"
