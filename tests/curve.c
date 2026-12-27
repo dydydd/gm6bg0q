@@ -12,6 +12,7 @@ struct gm6_state {
 	struct work_struct manual_work;
 	struct pid *curve_owner;
 	unsigned long manual_deadline;
+	unsigned int curve_timeout_ms;
 };
 static struct pid owner, other, *current = &owner;
 static struct gm6_state state;
@@ -19,6 +20,15 @@ static unsigned long jiffies, delay_requested;
 static bool gm6_suspended, fail_disable;
 static uint8_t regs[65536];
 static int writes, sensor_error;
+static bool timed;
+static int fault_addr, fault_expected, fault_actual;
+
+void gm6_fan_fault(u16 addr, int expected, int actual)
+{
+    fault_addr = addr;
+    fault_expected = expected;
+    fault_actual = actual;
+}
 
 extern int gm6_manual(u32 value);
 extern int gm6_read(int index);
@@ -27,7 +37,9 @@ extern int gm6_limits_active(void);
 extern int gm6_curve(int start, u16 target);
 
 #define BIT(n) (1u << (n))
-#define HZ 100ul
+#define HZ 1000ul
+#define jiffies_to_msecs(x) ((unsigned int)(x))
+#define dev_info(...) ((void)0)
 #define guard(kind) (void)
 #define gm6_lock state
 #define task_tgid(p) (p)
@@ -38,17 +50,19 @@ extern int gm6_curve(int start, u16 target);
 #define min_t(t,a,b) ((a) < (b) ? (a) : (b))
 #define to_delayed_work(p) (p)
 #define container_of(p,t,m) ((t *)(p))
-#define dev_err_ratelimited(...) ((void)0)
+#define dev_err_ratelimited(dev, ...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define mod_delayed_work(q,w,d) (delay_requested = (d))
 
 int gm6_ecrr(u16 addr)
 {
+	if (timed) jiffies += 12;
 	return sensor_error ? -EIO : regs[addr];
 }
 
 int gm6_wmi(const uint8_t *packet, uint8_t *reply)
 {
 	u16 addr = packet[0] | (packet[1] << 8);
+	if (timed) jiffies += packet[5] ? 56 : 67;
 	if (!packet[5]) {
 		assert(addr == 0x7c5 || addr == 0x7c6 || addr == 0x1804 ||
 		       addr == 0x1809 || (addr >= 0xf00 && addr < 0xf60));
@@ -72,9 +86,10 @@ static void start(void)
 	regs[0x464] = regs[0x46c] = 12;
 	regs[0x1804] = regs[0x1809] = 100;
 	assert(!gm6_curve_locked(&state, 0x19696));
+	assert(state.manual_deadline == jiffies + 3 * HZ);
 	assert(gm6_manual_active() && owner.refs == 1);
 	assert(gm6_read(22) == 0x8004);
-	assert(delay_requested == HZ);
+	assert(delay_requested == HZ && state.curve_timeout_ms == 0);
 }
 
 static void released(void)
@@ -131,9 +146,31 @@ int main(void)
 		case 6: regs[0x43e] = 255; break;
 		}
 		gm6_manual_work(&state.manual_work);
+		assert(state.curve_timeout_ms == (fault ? 0u : 3000u));
 		sensor_error = 0;
 		released();
 	}
+	assert(fault_addr == 0x1804 && fault_expected == 150 && fault_actual == 0);
+	timed = true;
+	unsigned long before = jiffies;
+	start();
+	assert(jiffies - before > 25 * HZ);
+	jiffies += 1200;
+	gm6_manual_work(&state.manual_work);
+	assert(!gm6_curve_locked(&state, 0xb4b4));
+	jiffies += 3000;
+	before = jiffies;
+	gm6_manual_work(&state.manual_work);
+	assert(state.curve_timeout_ms == 3000);
+	assert(jiffies - before > 20 * HZ);
+	released();
+
+	start();
+	jiffies += 2900;
+	assert(gm6_curve_locked(&state, 0x9696) == -ETIMEDOUT);
+	released();
+	assert(!state.curve_timeout_ms);
+	timed = false;
 	start();
 	fail_disable = true;
 	assert(gm6_release_manual_locked(&state) < 0 && gm6_manual_active());

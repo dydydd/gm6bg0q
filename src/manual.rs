@@ -19,6 +19,19 @@ const BANK_LEN: u16 = 48;
 
 const ADDR_CPU_REQUEST: u16 = 0x1804;
 const ADDR_GPU_REQUEST: u16 = 0x1809;
+const CHANNELS: [(u16, u16, u16); 2] = [
+    (32, ADDR_CPU_REQUEST, 0xff00),
+    (80, ADDR_GPU_REQUEST, 0x00ff),
+];
+
+fn expect(ec: &mut impl Ec, address: u16, expected: u8) -> Result<(), i32> {
+    let actual = ec.read(address)?;
+    if actual != expected {
+        ec.mismatch(address, expected, actual);
+        return Err(ERR_IO);
+    }
+    Ok(())
+}
 
 fn staged_byte(request: u16, offset: u16) -> u8 {
     let (is_gpu, pos) = if offset < BANK_LEN {
@@ -215,9 +228,7 @@ impl Manual {
         }
         self.ctrl_attempted = true;
         ec.write(ADDR_TABLE_CTRL, TABLE_CTRL_BIT)?;
-        if ec.read(ADDR_TABLE_CTRL)? & TABLE_CTRL_BIT == 0 {
-            return Err(ERR_IO);
-        }
+        expect(ec, ADDR_TABLE_CTRL, TABLE_CTRL_BIT)?;
 
         for offset in 0..TABLE_LEN {
             if ec.read(ADDR_TABLE_ENABLE)? & TABLE_ENABLE_BIT != 0 {
@@ -232,14 +243,13 @@ impl Manual {
         }
         for offset in 0..TABLE_LEN {
             let address = TABLE_BASE.saturating_add(offset);
-            if ec.read(address)? != staged_byte(self.request, offset) {
-                return Err(ERR_IO);
-            }
+            expect(ec, address, staged_byte(self.request, offset))?;
         }
 
         before_enable(ec)?;
         let ctrl = ec.read(ADDR_TABLE_CTRL)?;
         if ctrl & TABLE_CTRL_BIT == 0 {
+            ec.mismatch(ADDR_TABLE_CTRL, TABLE_CTRL_BIT, ctrl);
             return Err(ERR_IO);
         }
         if ctrl != TABLE_CTRL_BIT {
@@ -258,33 +268,51 @@ impl Manual {
 
         self.enable_attempted = true;
         ec.write(ADDR_TABLE_ENABLE, TABLE_ENABLE_BIT)?;
-        if ec.read(ADDR_TABLE_ENABLE)? & TABLE_ENABLE_BIT == 0 {
-            return Err(ERR_IO);
-        }
+        expect(ec, ADDR_TABLE_ENABLE, TABLE_ENABLE_BIT)?;
 
         ec.write(ADDR_CPU_REQUEST, (self.request >> 8) as u8)?;
         ec.write(ADDR_GPU_REQUEST, (self.request & 0xff) as u8)?;
         Ok(())
     }
 
-    fn verify_targets(&self, ec: &mut impl Ec) -> Result<(), i32> {
-        if !self.active
-            || !self.enable_attempted
-            || self.pending.is_some()
-            || ec.read(ADDR_TABLE_CTRL)? != TABLE_CTRL_BIT
-            || ec.read(ADDR_TABLE_ENABLE)? != TABLE_ENABLE_BIT
-            || ec.read(ADDR_FULL_FAN)? & FULL_FAN_BIT != 0
-        {
+    fn verify_targets(
+        &self,
+        ec: &mut impl Ec,
+        just_written: u16,
+        sample: &mut impl FnMut() -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if !self.active || !self.enable_attempted || self.pending.is_some() {
             return Err(ERR_BUSY);
         }
-        for (offset, addr) in [(32, ADDR_CPU_REQUEST), (80, ADDR_GPU_REQUEST)] {
-            let expected = staged_byte(self.request, offset);
-            if ec.read(TABLE_BASE.saturating_add(offset))? != expected || ec.read(addr)? != expected
-            {
-                return Err(ERR_IO);
+        // The two request windows can lag a change. Only re-read a just-written
+        // channel, never retry a write, a transport error or a changed table.
+        for attempt in 0..4 {
+            expect(ec, ADDR_TABLE_CTRL, TABLE_CTRL_BIT)?;
+            expect(ec, ADDR_TABLE_ENABLE, TABLE_ENABLE_BIT)?;
+            if ec.read(ADDR_FULL_FAN)? & FULL_FAN_BIT != 0 {
+                return Err(ERR_BUSY);
             }
+            let mut settling = false;
+            for (offset, addr, mask) in CHANNELS {
+                let expected = staged_byte(self.request, offset);
+                expect(ec, TABLE_BASE.saturating_add(offset), expected)?;
+                let actual = ec.read(addr)?;
+                if actual != expected {
+                    if attempt == 0 || attempt == 3 {
+                        ec.mismatch(addr, expected, actual);
+                    }
+                    if attempt == 3 || just_written & mask == 0 || !(50..=200).contains(&actual) {
+                        return Err(ERR_IO);
+                    }
+                    settling = true;
+                }
+            }
+            if !settling {
+                return Ok(());
+            }
+            sample()?;
         }
-        Ok(())
+        Err(ERR_IO)
     }
 
     fn change_target(
@@ -296,19 +324,12 @@ impl Manual {
         mask: u16,
     ) -> Result<(), i32> {
         let value = staged_byte(next, offset);
-        if value == staged_byte(self.request, offset) {
-            return Ok(());
-        }
-        self.verify_targets(ec)?;
         self.pending = Some((offset, value));
         ec.write(TABLE_BASE.saturating_add(offset), value)?;
-        if ec.read(TABLE_BASE.saturating_add(offset))? != value {
-            return Err(ERR_IO);
-        }
+        expect(ec, TABLE_BASE.saturating_add(offset), value)?;
         self.request = (self.request & !mask) | (next & mask);
         self.pending = None;
-        ec.write(addr, value)?;
-        self.verify_targets(ec)
+        ec.write(addr, value)
     }
 
     /// The caller serializes the session and must release on ANY error, including
@@ -345,11 +366,16 @@ impl Manual {
                 guard(bus)?;
                 sample()
             })?;
-        } else {
-            self.change_target(ec, 32, ADDR_CPU_REQUEST, next, 0xff00)?;
-            self.change_target(ec, 80, ADDR_GPU_REQUEST, next, 0x00ff)?;
+            return self.verify_targets(ec, 0xffff, &mut sample);
         }
-        self.verify_targets(ec)
+        self.verify_targets(ec, 0, &mut sample)?;
+        for (offset, addr, mask) in CHANNELS {
+            if (next ^ self.request) & mask != 0 {
+                self.change_target(ec, offset, addr, next, mask)?;
+                self.verify_targets(ec, mask, &mut sample)?;
+            }
+        }
+        Ok(())
     }
 
     fn cleanup(&mut self, ec: &mut impl Ec) -> Result<(), i32> {
@@ -934,5 +960,58 @@ mod tests {
         assert_eq!(m.curve(&mut ec, true, Some(0x9696), || Ok(())), Err(ERR_IO));
         m.apply(&mut ec, 0).unwrap();
         assert!(ec.table_is_zero());
+    }
+
+    #[test]
+    fn request_settling_rechecks_sensors_without_retrying_writes() {
+        let (mut m, mut ec) = (Manual::new(), MockEc::new());
+        ec.script_read(ADDR_CPU_REQUEST, 3, Ok(100));
+        ec.script_read(ADDR_CPU_REQUEST, 4, Ok(110));
+        let mut samples = 0;
+        m.curve(&mut ec, true, Some(0x9696), || {
+            samples += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(samples, 4);
+        assert_eq!(
+            ec.writes
+                .iter()
+                .filter(|&&(a, _)| a == ADDR_CPU_REQUEST)
+                .count(),
+            1
+        );
+        ec.writes.clear();
+        let n = ec.read_counts[&ADDR_GPU_REQUEST];
+        for repeat in 2..=5 {
+            ec.script_read(ADDR_GPU_REQUEST, n + repeat, Ok(150));
+        }
+        assert_eq!(
+            m.curve(&mut ec, false, Some(0x96b4), || Ok(())),
+            Err(ERR_IO)
+        );
+        assert_eq!(ec.writes, [(0xf50, 180), (0x1809, 180)]);
+        m.apply(&mut ec, 0).unwrap();
+        assert!(ec.table_is_zero());
+    }
+
+    #[test]
+    fn stop_on_sensor_or_transport_failure_during_verification() {
+        for transient in [Ok(100), Err(-5)] {
+            let (mut m, mut ec) = (Manual::new(), MockEc::new());
+            ec.script_read(ADDR_CPU_REQUEST, 3, transient);
+            let mut samples = [Ok(()), Ok(()), Err(-34)].into_iter();
+            assert_eq!(
+                m.curve(&mut ec, true, Some(0x9696), || samples.next().unwrap()),
+                if transient.is_err() {
+                    Err(-5)
+                } else {
+                    Err(-34)
+                }
+            );
+            assert_eq!(ec.read_counts[&ADDR_CPU_REQUEST], 3);
+            m.apply(&mut ec, 0).unwrap();
+            assert!(ec.table_is_zero());
+        }
     }
 }

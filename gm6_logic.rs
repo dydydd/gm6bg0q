@@ -32,12 +32,15 @@ use control::Ec;
 
 unsafe extern "C" {
     fn gm6_ecrr(address: u16) -> i32;
+    fn gm6_fan_fault(address: u16, expected: i32, actual: i32);
     fn gm6_wmi(request: *const u8, reply: *mut u8) -> i32;
 }
 
 struct Bus;
 
-struct ManualBus;
+struct ManualBus {
+    polling: bool,
+}
 
 struct Shared<T>(core::cell::UnsafeCell<Option<T>>);
 
@@ -96,14 +99,31 @@ impl Ec for Bus {
 
 impl Ec for ManualBus {
     fn read(&mut self, address: u16) -> Result<u8, i32> {
-        transaction(address, None)
+        // The board's RKBC method sleeps 50 ms per WMI read. Keep staging
+        // and cleanup on WMI, use known ECRR bytes for active safety polls.
+        let result = if self.polling
+            && matches!(
+                address,
+                0x740 | 0x78e | 0x751 | 0x783..=0x785 | 0x7c5 | 0x7c6 | 0xf20 | 0xf50
+            ) {
+            ecrr(address)
+        } else {
+            transaction(address, None)
+        };
+        result.inspect_err(|&err| unsafe { gm6_fan_fault(address, -1, err) })
+    }
+
+    fn mismatch(&mut self, address: u16, expected: u8, actual: u8) {
+        unsafe { gm6_fan_fault(address, i32::from(expected), i32::from(actual)) }
     }
 
     fn write(&mut self, address: u16, value: u8) -> Result<(), i32> {
         if !manual_writable(address) {
             return Err(-1);
         }
-        transaction(address, Some(value)).map(|_| ())
+        transaction(address, Some(value))
+            .map(|_| ())
+            .inspect_err(|&err| unsafe { gm6_fan_fault(address, i32::from(value), err) })
     }
 }
 
@@ -169,7 +189,7 @@ extern "C" fn gm6_manual(value: u32) -> i32 {
     unsafe {
         MANUAL.with(manual::Manual::new, |manual| {
             manual
-                .apply(&mut ManualBus, value)
+                .apply(&mut ManualBus { polling: false }, value)
                 .map_or_else(|error| error, |()| 0)
         })
     }
@@ -191,7 +211,9 @@ extern "C" fn gm6_curve(start: i32, target: u16) -> i32 {
         MANUAL.with(manual::Manual::new, |manual| {
             manual
                 .curve(
-                    &mut ManualBus,
+                    &mut ManualBus {
+                        polling: start == 0,
+                    },
                     start != 0,
                     (target != 0).then_some(target),
                     curve_sample,

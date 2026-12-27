@@ -16,6 +16,12 @@ extern uint16_t gm6_key_step(uint8_t pos, uint8_t data, uint8_t aux);
 static uint8_t regs[65536];
 static int writes, fault, cutoff = 4;
 
+void gm6_fan_fault(uint16_t address, int expected, int actual)
+{
+	fprintf(stderr, "Unexpected fan fault at %x (%d, %d)\n", address, expected, actual);
+	assert(0);
+}
+
 int gm6_ecrr(uint16_t address)
 {
 	return address == 0x43e ? 49 : regs[address];

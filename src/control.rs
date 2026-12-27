@@ -4,6 +4,8 @@ pub trait Ec {
     fn read(&mut self, addr: u16) -> Result<u8, i32>;
     #[doc = "Issue one write. An error may occur after the EC accepted it."]
     fn write(&mut self, addr: u16, value: u8) -> Result<(), i32>;
+    /// Report a readback mismatch before another poll or rollback.
+    fn mismatch(&mut self, _addr: u16, _expected: u8, _actual: u8) {}
 }
 
 const ERR_INVAL: i32 = -22;

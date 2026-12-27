@@ -78,6 +78,15 @@ def wait_idle(dev):
         time.sleep(0.2)
 
 
+def verify_expiry(dev):
+    # The EC disable and table cleanup share gm6_lock with manual_active.
+    # Measure the driver's timeout decision, not time spent behind that lock.
+    wait_idle(dev)
+    elapsed = int(read(dev / "curve_timeout_ms"))
+    require(3000 <= elapsed < 6000, f"未确认三秒心跳超时，内核记录 {elapsed} ms")
+    return elapsed
+
+
 def watchdog(dev):
     node = dev / "curve_target"
 
@@ -89,7 +98,13 @@ def watchdog(dev):
     require(max(targets(dev)) <= 150, "初始请求超过 150，跳过分路升速")
     try:
         for index, (cpu, gpu) in enumerate(((150, 150), (180, 150), (180, 180))):
-            send(((index == 0) << 16) | (cpu << 8) | gpu)
+            if not index:
+                print("正在暂存和核对风扇表，首次请求可能需要约 30 秒", flush=True)
+            before = time.monotonic()
+            try:
+                send(((index == 0) << 16) | (cpu << 8) | gpu)
+            except OSError as error:
+                raise RuntimeError(f"请求 {cpu}/{gpu} 失败，耗时 {time.monotonic()-before:.2f}s，{error}") from error
             require(read(dev / "manual_active") == "1" and targets(dev) == (cpu, gpu),
                     "手动状态或请求回读异常")
             require(int(read(dev / "fan_control_raw")) == 0x8004, "EC 手动控制字节与预期不符")
@@ -98,9 +113,8 @@ def watchdog(dev):
                 time.sleep(1)
         # No more heartbeats. Early thermal/sensor exits must not pass as a timeout.
         started = time.monotonic()
-        wait_idle(dev)
-        elapsed = time.monotonic() - started
-        require(2 < elapsed < 6, f"释放时序异常 {elapsed:.2f}s")
+        print("停止续期，等待内核退出和清表，清表可能需要约 25 秒", flush=True)
+        elapsed = verify_expiry(dev)
         try:
             send(0xb4b4)
         except OSError as error:
@@ -108,7 +122,7 @@ def watchdog(dev):
                 raise
         else:
             raise RuntimeError("已过期的请求被接受")
-        print(f"停止续期后 {elapsed:.2f}s 释放，过期更新已拒绝", flush=True)
+        print(f"内核心跳超时 {elapsed} ms，含清表共 {time.monotonic()-started:.2f}s，过期更新已拒绝", flush=True)
     finally:
         if read(dev / "manual_active") != "0":
             try:
@@ -132,6 +146,7 @@ def exercise(dev, mode):
     require(max(targets(dev)) <= 150, "自动调速请求仍高，跳过第二轮")
     baseline = [sensors(dev) for _ in range(3)]
     print("固件自动调速 RPM", baseline, flush=True)
+    print("第二轮含暂存、9 秒实控和清表，请等待约一分钟", flush=True)
     result = command(CLI, "curve-run", *ARGS, "9")
     print(result, flush=True)
     rows = [re.findall(r"(\d+) RPM", line) for line in result.splitlines() if line.startswith("实控目标 ")]
@@ -213,7 +228,21 @@ def main():
     mode = idle(device())
     print("初检通过，模式字节", mode, "两遍风扇表均为零", flush=True)
     if args.live:
-        live(mode)
+        since = int(time.time())
+        try:
+            live(mode)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.stdout:
+                print(error.stdout, flush=True)
+            raise SystemExit(f"短测失败，{error}") from error
+        finally:
+            print("本次内核风扇诊断", flush=True)
+            try:
+                subprocess.run(["journalctl", "-k", "-b", "--no-pager", "--since", f"@{since}",
+                                "--grep", "gm6bg0q: (fan |ECRR )|curve (start|refresh|guard|cleanup|heartbeat)|failed to release manual fan",
+                                "-n", "24", "-o", "short-precise"], check=False, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as log_error:
+                print("无法读取日志", log_error)
 
 
 if __name__ == "__main__":

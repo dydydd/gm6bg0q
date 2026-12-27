@@ -68,6 +68,25 @@ class SmokeTest(unittest.TestCase):
         if self.wait_error:
             raise self.wait_error
 
+    def test_watchdog_requires_kernel_expiry_even_after_long_cleanup(self):
+        for value in ("0", "2999", "6000", "3000", "3200"):
+            (self.root / "curve_timeout_ms").write_text(value)
+            if value in ("3000", "3200"):
+                self.assertEqual(smoke.verify_expiry(self.root), int(value))
+            else:
+                with self.assertRaisesRegex(RuntimeError, "未确认"):
+                    smoke.verify_expiry(self.root)
+
+    def test_watchdog_io_error_preserves_original_errno(self):
+        node = self.root / "curve_target"
+        node.touch()
+        (self.root / "manual_active").write_text("0")
+        with patch.object(smoke, "targets", return_value=(100, 100)), \
+             patch.object(Path, "open", side_effect=OSError(5, "I/O")), \
+             patch.object(smoke, "read", return_value="0"), \
+             self.assertRaisesRegex(RuntimeError, "150/150.*Errno 5"):
+            smoke.watchdog(self.root)
+
     def test_restore_after_load_failure(self):
         self.fail_load = True
         with self.assertRaisesRegex(RuntimeError, "load"):

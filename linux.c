@@ -51,11 +51,13 @@ struct gm6_state {
 	struct delayed_work manual_work;
 	unsigned long manual_deadline;
 	struct pid *curve_owner;
+	unsigned int curve_timeout_ms;
 	u32 values[6];
 	u32 valid;
 };
 
 int gm6_ecrr(u16 address);
+void gm6_fan_fault(u16 address, int expected, int actual);
 int gm6_wmi(const u8 *request, u8 *reply);
 extern int gm6_qualify(void);
 extern int gm6_read(int index);
@@ -80,8 +82,10 @@ int gm6_ecrr(u16 address)
 	arg.integer.value = address;
 	status = acpi_evaluate_integer(NULL, "\\_SB.INOU.ECRR", &args, &value);
 	usleep_range(6000, 12000);
-	if (ACPI_FAILURE(status))
+	if (ACPI_FAILURE(status)) {
+		pr_err_ratelimited("gm6bg0q: ECRR 0x%04x failed (ACPI %u)\n", address, status);
 		return -EIO;
+	}
 	if (value > U8_MAX)
 		return -ERANGE;
 	return value;
@@ -109,6 +113,24 @@ int gm6_wmi(const u8 *request, u8 *reply)
 	}
 	kfree(out.pointer);
 	return result;
+}
+
+/* Negative actual means transport failure. Never issue a retry write. */
+void gm6_fan_fault(u16 address, int expected, int actual)
+{
+	lockdep_assert_held(&gm6_lock);
+	if (actual < 0) {
+		pr_err_ratelimited("gm6bg0q: fan %s 0x%04x value=%d error=%d\n",
+				   expected < 0 ? "read" : "write", address, expected, actual);
+	} else if (address == 0x1804 || address == 0x1809) {
+		int request = gm6_ecrr(address == 0x1804 ? 0x461 : 0x469);
+
+		pr_warn_ratelimited("gm6bg0q: fan 0x%04x expected=%d actual=%d ECRR request=%d\n",
+				   address, expected, actual, request);
+	} else {
+		pr_err_ratelimited("gm6bg0q: fan 0x%04x expected=%d actual=%d\n",
+				   address, expected, actual);
+	}
 }
 
 static int gm6_ap_wmi_read_locked(void)
@@ -352,7 +374,7 @@ static int gm6_curve_locked(struct gm6_state *state, u32 value)
 	bool start = value & BIT(16);
 	u16 target = value;
 	int result;
-	unsigned long deadline, now;
+	unsigned long entered, now;
 
 	if (gm6_suspended)
 		return -EIO;
@@ -371,22 +393,27 @@ static int gm6_curve_locked(struct gm6_state *state, u32 value)
 			return result ? result : -ETIMEDOUT;
 		}
 	}
-	deadline = jiffies + 3 * HZ;
+	entered = jiffies;
 	result = gm6_curve(start, target);
 	now = jiffies;
-	if (!result && (time_after_eq(now, deadline) ||
-			(!start && time_after_eq(now, state->manual_deadline))))
+	/* Staging and verifying the disabled table can take tens of seconds.
+	 * A renewal, in contrast, must finish within the existing lease. */
+	if (!result && !start && time_after_eq(now, state->manual_deadline))
 		result = -ETIMEDOUT;
 	if (result) {
-		int cleanup = gm6_stop_curve(state);
+		int cleanup;
 
+		dev_err_ratelimited(state->dev, "curve %s failed (%d), elapsed %u ms\n",
+				    start ? "start" : "refresh", result,
+				    jiffies_to_msecs(now - entered));
+		cleanup = gm6_stop_curve(state);
 		return cleanup ? cleanup : result;
 	}
-	state->manual_deadline = deadline;
+	state->manual_deadline = now + 3 * HZ;
 	if (start) {
+		state->curve_timeout_ms = 0;
 		state->curve_owner = get_pid(task_tgid(current));
-		mod_delayed_work(system_wq, &state->manual_work,
-				 min_t(unsigned long, HZ, deadline - now));
+		mod_delayed_work(system_wq, &state->manual_work, HZ);
 	}
 	return 0;
 }
@@ -410,6 +437,17 @@ static ssize_t curve_target_store(struct device *dev, struct device_attribute *a
 	return count;
 }
 static DEVICE_ATTR_WO(curve_target);
+
+/* Only a genuine missed heartbeat sets this. Cleanup may take much longer. */
+static ssize_t curve_timeout_ms_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
+{
+	struct gm6_state *state = dev_get_drvdata(dev);
+
+	guard(mutex)(&gm6_lock);
+	return sysfs_emit(buf, "%u\n", state->curve_timeout_ms);
+}
+static DEVICE_ATTR_RO(curve_timeout_ms);
 
 static ssize_t manual_fan_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
@@ -601,12 +639,13 @@ static struct attribute *gm6_attrs[] = {
 	&sensor_dev_attr_manual_fan.dev_attr.attr,
 	&sensor_dev_attr_manual_active.dev_attr.attr,
 	&sensor_dev_attr_tdp.dev_attr.attr, &dev_attr_fan_table.attr,
-	&sensor_dev_attr_fan_control_raw.dev_attr.attr, &dev_attr_curve_target.attr, NULL
+	&sensor_dev_attr_fan_control_raw.dev_attr.attr, &dev_attr_curve_target.attr,
+	&dev_attr_curve_timeout_ms.attr, NULL
 };
 
 static umode_t gm6_visible(struct kobject *obj, struct attribute *attr, int index)
 {
-	if (attr == &dev_attr_curve_target.attr)
+	if (attr == &dev_attr_curve_target.attr || attr == &dev_attr_curve_timeout_ms.attr)
 		return enable_writes && enable_curve ? attr->mode : 0;
 	if (attr == &sensor_dev_attr_manual_fan.dev_attr.attr)
 		return enable_writes && enable_manual ? attr->mode : 0;
@@ -746,12 +785,16 @@ static void gm6_manual_work(struct work_struct *work)
 	}
 	now = jiffies;
 	if (state->curve_owner) {
-		result = time_before(now, state->manual_deadline) ?
-			gm6_curve(0, 0) : -ETIMEDOUT;
+		result = time_before(now, state->manual_deadline) ? gm6_curve(0, 0) : 0;
 		now = jiffies;
 		if (result || time_after_eq(now, state->manual_deadline)) {
-			dev_err_ratelimited(state->dev, "curve guard stopped control: %d\n",
-					    result ? result : -ETIMEDOUT);
+			if (result) {
+				dev_err_ratelimited(state->dev, "curve guard stopped control: %d\n", result);
+			} else {
+				state->curve_timeout_ms = jiffies_to_msecs(now - (state->manual_deadline - 3 * HZ));
+				dev_info(state->dev, "curve heartbeat expired after %u ms\n",
+					 state->curve_timeout_ms);
+			}
 			gm6_stop_curve(state);
 			return;
 		}
