@@ -2,6 +2,7 @@ mod boost;
 mod charge_ec;
 mod charge_watch;
 mod cli;
+mod cpu_power;
 mod curve;
 mod gpu;
 mod health;
@@ -290,8 +291,9 @@ fn main() -> io::Result<()> {
         Action::Lid => return lid::report(),
         Action::LidEvents => return lid_events::report(),
         Action::WatchResume(seconds) => return health::watch_resume(seconds),
+        Action::CpuPower => return cpu_power::report(),
         Action::Boost(seconds) => return boost::report(seconds),
-        Action::BoostService(start) => return boost::service(start),
+        Action::BoostService(false) => return boost::service(false),
         Action::ChargeWatch(seconds) => return charge_watch::report(seconds),
         Action::ChargeEc => return charge_ec::report(),
         Action::Curve(seconds) => {
@@ -375,6 +377,15 @@ fn main() -> io::Result<()> {
     if action == Action::Sensors {
         return sensors(&dev);
     }
+    if action == Action::BoostService(true) {
+        let _guard = lock("gm6bg0q.lock")?;
+        for key in ["pl1", "pl2", "pl4", "manual_active"] {
+            if number(&dev, key)? != 0 {
+                return Err(io::Error::other("请先释放 CPU 功耗覆盖和手动风扇控制"));
+            }
+        }
+        return boost::service(true);
+    }
     if let Action::Listen(persist) = action {
         hotkey_access(Path::new(HOTKEYS), Path::new(WRITES), &dev)?;
         return listen(&dev, persist);
@@ -401,7 +412,12 @@ fn main() -> io::Result<()> {
         }
         Action::Mode(mode, persist) => change(&dev, &mut Firmware, mode, persist),
         Action::Restore => change(&dev, &mut Firmware, Some(saved(&Firmware)?), false),
-        Action::Set(key, value) => submit(&dev, key, value),
+        Action::Set(key, value) => {
+            if key == "tdp" && value != 0 {
+                boost::guard_cpu_limits()?;
+            }
+            submit(&dev, key, value)
+        }
         _ => unreachable!(),
     }
 }

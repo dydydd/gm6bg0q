@@ -9,7 +9,7 @@ const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
 const SERVICE: &str = "nvidia-powerd.service";
 const GPU_ROOT: &str = "/proc/driver/nvidia/gpus";
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
-const SMI_QUERY: &str = "--query-gpu=power.draw,power.limit,power.default_limit,power.max_limit,utilization.gpu,temperature.gpu";
+const SMI_QUERY: &str = "--query-gpu=power.draw,enforced.power.limit,power.default_limit,power.max_limit,utilization.gpu,temperature.gpu";
 const SMI_FORMAT: &str = "--format=csv,noheader,nounits";
 const START_SETTLE: Duration = Duration::from_millis(500);
 
@@ -77,6 +77,17 @@ fn unit_show() -> UnitShow {
         Ok(out) if out.status.success() => parse_show(&String::from_utf8_lossy(&out.stdout)),
         _ => UnitShow::default(),
     }
+}
+
+pub fn guard_cpu_limits() -> io::Result<()> {
+    if ac_state() != Some(true) {
+        return Err(io::Error::other("仅交流电在线可设置 CPU 功耗"));
+    }
+    let unit = unit_show();
+    if unit.active.as_deref() != Some("inactive") {
+        return Err(io::Error::other("请先停止 nvidia-powerd 并核对服务状态"));
+    }
+    Ok(())
 }
 
 fn boost_from_power(text: &str) -> Option<String> {
@@ -151,7 +162,7 @@ fn smi_samples() -> Option<Vec<Sample>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoostClass {
     SampledHigher,
-    ConfiguredHigher,
+    EnforcedHigher,
     Normal,
     Unavailable,
 }
@@ -166,7 +177,7 @@ fn classify(samples: Option<&[Sample]>) -> BoostClass {
     if gpu[0].is_some_and(|d| d.is_finite() && d > def) {
         BoostClass::SampledHigher
     } else if gpu[1].is_some_and(|l| l.is_finite() && l > def) {
-        BoostClass::ConfiguredHigher
+        BoostClass::EnforcedHigher
     } else if gpu[0].is_none() && gpu[1].is_none() {
         BoostClass::Unavailable
     } else {
@@ -177,7 +188,7 @@ fn classify(samples: Option<&[Sample]>) -> BoostClass {
 fn class_label(class: BoostClass) -> &'static str {
     match class {
         BoostClass::SampledHigher => "sampled_draw_above_default（仅采样值，不证明原因）",
-        BoostClass::ConfiguredHigher => "configured_limit_above_default（仅配置值，不证明原因）",
+        BoostClass::EnforcedHigher => "enforced_limit_above_default（仅执行上限，不证明原因）",
         BoostClass::Normal => "not_above_default（可用读数未超过默认值）",
         BoostClass::Unavailable => "unavailable（缺失、多 GPU 或无法读取）",
     }
@@ -406,7 +417,7 @@ mod tests {
         );
         assert_eq!(
             classify(Some(&[s(40.0, 55.0, 50.0)])),
-            BoostClass::ConfiguredHigher
+            BoostClass::EnforcedHigher
         );
         assert_eq!(classify(Some(&[s(40.0, 50.0, 50.0)])), BoostClass::Normal);
         let two = [s(60.0, 55.0, 50.0), s(60.0, 55.0, 50.0)];
@@ -415,9 +426,9 @@ mod tests {
         let no_limit = [Some(60.0), None, Some(50.0), None, None, None];
         assert_eq!(classify(Some(&[no_limit])), BoostClass::SampledHigher);
         let no_draw = [None, Some(55.0), Some(50.0), None, None, None];
-        assert_eq!(classify(Some(&[no_draw])), BoostClass::ConfiguredHigher);
+        assert_eq!(classify(Some(&[no_draw])), BoostClass::EnforcedHigher);
         let bad_draw = [Some(f64::NAN), Some(55.0), Some(50.0), None, None, None];
-        assert_eq!(classify(Some(&[bad_draw])), BoostClass::ConfiguredHigher);
+        assert_eq!(classify(Some(&[bad_draw])), BoostClass::EnforcedHigher);
         let missing = parse_smi("[N/A], [N/A], [N/A], [N/A], [N/A], [N/A]");
         assert_eq!(classify(Some(&missing)), BoostClass::Unavailable);
     }
@@ -466,6 +477,7 @@ mod tests {
         }
         assert_eq!(systemctl_verb(true), "start");
         assert_eq!(systemctl_verb(false), "stop");
+        assert_eq!(SMI_QUERY.split(',').nth(1), Some("enforced.power.limit"));
         assert!(!SMI_QUERY.contains("-pl"));
         assert_eq!(SMI_QUERY.split(',').count(), 6);
         assert!(verify_active(true, Some("active")).is_ok());

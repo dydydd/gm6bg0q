@@ -214,7 +214,7 @@ fn trial_result(detail: &str) -> Result<String, String> {
     Ok("已退出手动控制，EC 控制字节已清零".into())
 }
 
-fn curve_available(root: &std::path::Path) -> bool {
+fn has_attributes(root: &std::path::Path, keys: &[&str]) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
     };
@@ -228,15 +228,19 @@ fn curve_available(root: &std::path::Path) -> bool {
         return false;
     };
     let dev = entry.path().join("gm6bg0q");
-    devices.next().is_none()
-        && [
+    devices.next().is_none() && keys.iter().all(|key| dev.join(key).is_file())
+}
+
+fn curve_available(root: &std::path::Path) -> bool {
+    has_attributes(
+        root,
+        &[
             "curve_target",
             "fan_request_raw",
             "fan_control_raw",
             "curve_timeout_ms",
-        ]
-        .iter()
-        .all(|key| dev.join(key).is_file())
+        ],
+    )
 }
 
 impl Backend for CliBackend {
@@ -266,6 +270,8 @@ impl Backend for CliBackend {
                 "无法解析 gm6bg0q 输出：{error}\n请确认 CLI 为支持 status/sensors/gpu/boost/curve 的新版本。"
             )
         })?;
+        snapshot.limits_available =
+            has_attributes(std::path::Path::new("/sys/bus/wmi/devices"), &["tdp"]);
         snapshot.curve_available = curve_available(std::path::Path::new("/sys/bus/wmi/devices"));
         Ok(snapshot)
     }
@@ -372,6 +378,13 @@ mod tests {
         assert_pkexec_write(Action::SetFnLock(false), &["fn-lock", "off"]);
         assert_pkexec_write(Action::SetAcAutoBoot(true), &["ac-auto-boot", "on"]);
         assert_pkexec_write(Action::SetUsbPowerShare(true), &["usb-powershare", "on"]);
+        assert_pkexec_write(
+            Action::SetLimits(Default::default()),
+            &["tdp", "35", "35", "100"],
+        );
+        assert_pkexec_write(Action::ReleaseLimits, &["tdp", "release"]);
+        assert_pkexec_write(Action::DynamicBoost(true), &["boost", "start"]);
+        assert_pkexec_write(Action::DynamicBoost(false), &["boost", "stop"]);
         assert_pkexec_write(Action::ResetTdp, &["reset-tdp"]);
     }
 

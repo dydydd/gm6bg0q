@@ -3,7 +3,7 @@
 //! The UI never builds a shell command. It only creates the small, closed set
 //! of [`Action`] values below, and this module turns them into the exact argv
 //! that the CLI documents. That keeps the write allowlist testable and keeps
-//! arbitrary commands, privilege escalation, fan tables and TDP values out of
+//! arbitrary commands, manual fan tables and unvalidated power limits out of
 //! the process boundary.
 
 use std::fmt;
@@ -168,6 +168,34 @@ impl fmt::Display for RgbColor {
     }
 }
 
+/// Only the GM6BG0Q range exercised on this machine. PL4 has one tested value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuLimits(u8, u8);
+
+impl CpuLimits {
+    pub fn new(pl1: u8, pl2: u8) -> Option<Self> {
+        ((35..=80).contains(&pl1) && (pl1..=80).contains(&pl2)).then_some(Self(pl1, pl2))
+    }
+
+    pub fn values(self) -> [u32; 3] {
+        [self.0.into(), self.1.into(), 100]
+    }
+
+    pub fn step(self, index: usize, delta: i8) -> Option<Self> {
+        match index {
+            0 => Self::new(self.0.checked_add_signed(delta)?, self.1),
+            1 => Self::new(self.0, self.1.checked_add_signed(delta)?),
+            _ => None,
+        }
+    }
+}
+
+impl Default for CpuLimits {
+    fn default() -> Self {
+        Self(35, 35)
+    }
+}
+
 /// Every write the console is allowed to request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -180,12 +208,15 @@ pub enum Action {
     SetFnLock(bool),
     SetAcAutoBoot(bool),
     SetUsbPowerShare(bool),
+    SetLimits(CpuLimits),
+    ReleaseLimits,
+    DynamicBoost(bool),
     ResetTdp,
 }
 
 impl Action {
     /// The strict argv allowlist. No shell, sudo, fan table, manual fan,
-    /// arbitrary TDP value, nvidia-smi or powerd start/stop can be produced.
+    /// arbitrary TDP value, service name or nvidia-smi command can be produced.
     pub fn arguments(self) -> Vec<String> {
         let pair = |first: &str, second: &str| vec![first.to_owned(), second.to_owned()];
         match self {
@@ -202,6 +233,17 @@ impl Action {
             Self::SetUsbPowerShare(enabled) => {
                 pair("usb-powershare", if enabled { "on" } else { "off" })
             }
+            Self::DynamicBoost(start) => pair("boost", if start { "start" } else { "stop" }),
+            Self::SetLimits(limits) => {
+                let [pl1, pl2, pl4] = limits.values();
+                vec![
+                    "tdp".into(),
+                    pl1.to_string(),
+                    pl2.to_string(),
+                    pl4.to_string(),
+                ]
+            }
+            Self::ReleaseLimits => pair("tdp", "release"),
             Self::ResetTdp => vec!["reset-tdp".to_owned()],
         }
     }
@@ -225,15 +267,28 @@ impl Action {
             Self::SetAcAutoBoot(false) => "关闭插电自动开机".to_owned(),
             Self::SetUsbPowerShare(true) => "开启 USB 关机供电".to_owned(),
             Self::SetUsbPowerShare(false) => "关闭 USB 关机供电".to_owned(),
-            Self::ResetTdp => "重置 TDP 持久化设置".to_owned(),
+            Self::SetLimits(limits) => {
+                let [a, b, c] = limits.values();
+                format!("应用 CPU 功耗覆盖  PL1 {a} W / PL2 {b} W / PL4 {c} W")
+            }
+            Self::ReleaseLimits => "释放本模块的 CPU 功耗覆盖".into(),
+            Self::DynamicBoost(true) => "启动 NVIDIA Dynamic Boost 服务".into(),
+            Self::DynamicBoost(false) => "停止 NVIDIA Dynamic Boost 服务".into(),
+            Self::ResetTdp => "清除旧版功耗覆盖".to_owned(),
         }
     }
 
     pub fn confirmation_body(self) -> &'static str {
-        if matches!(self, Self::CurveTrial(_)) {
+        if matches!(self, Self::SetLimits(_)) {
+            "仅在接通电源且 Dynamic Boost 服务停止时应用。覆盖会保留到主动释放或驱动清理，关闭控制台不会释放。PL2、PL4 的短时限制效果未确认。"
+        } else if matches!(self, Self::ReleaseLimits) {
+            "仅释放当前模块设置且仍匹配的功耗值，完成后核对三项读数是否归零。"
+        } else if matches!(self, Self::DynamicBoost(_)) {
+            "只启停 nvidia-powerd，不改变开机设置。运行时可能调整 CPU 与 GPU 的功耗分配，服务状态不能证明实际增益。"
+        } else if matches!(self, Self::CurveTrial(_)) {
             "将临时接管两路风扇，准备和恢复共约 55 秒。CPU 达 87°C 或 GPU 达 70°C 会退出。关闭窗口后限时任务可能继续，结束自动交回固件。"
         } else if self.destructive() {
-            "此操作会清除 TDP 持久化设置，属于高风险写入。它不会自动恢复，也不会修改风扇表。默认取消；只有明确点击高风险确认按钮后才会执行。"
+            "此操作会清除匹配旧版预设的功耗覆盖，属于高风险写入。它不会自动恢复，也不会修改风扇表。默认取消；只有明确点击高风险确认按钮后才会执行。"
         } else {
             "将修改 EC、键盘或电源设置。确认后执行，并在完成后重新读取状态；默认取消。"
         }
@@ -250,6 +305,8 @@ impl Action {
             Self::SetFnLock(_) => "fn-lock",
             Self::SetAcAutoBoot(_) => "ac-auto-boot",
             Self::SetUsbPowerShare(_) => "usb-powershare",
+            Self::DynamicBoost(_) => "boost",
+            Self::SetLimits(_) | Self::ReleaseLimits => "tdp",
             Self::ResetTdp => "reset-tdp",
         }
     }
@@ -321,13 +378,31 @@ mod tests {
             }
             assert!(
                 !args.iter().any(|arg| arg == "tdp"),
-                "only reset-tdp may mention TDP: {action:?}"
+                "unexpected limits command: {action:?}"
             );
             assert!(
                 !args.iter().any(|arg| arg == "start" || arg == "stop"),
-                "powerd service control is not allowed: {action:?}"
+                "unexpected service command: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn power_arguments_are_bounded_and_distinct_from_fan_boost() {
+        for (a, b) in [(34, 35), (36, 35), (35, 81), (81, 81)] {
+            assert!(CpuLimits::new(a, b).is_none());
+        }
+        let limits = CpuLimits::default();
+        assert!(limits.step(0, 1).is_none());
+        assert!(limits.step(1, -1).is_none());
+        assert_eq!(limits.step(1, 1).unwrap().values(), [35, 36, 100]);
+        assert_eq!(
+            Action::SetLimits(CpuLimits::new(80, 80).unwrap()).arguments(),
+            ["tdp", "80", "80", "100"]
+        );
+        assert_eq!(Action::ReleaseLimits.arguments(), ["tdp", "release"]);
+        assert_eq!(Action::DynamicBoost(true).arguments(), ["boost", "start"]);
+        assert_eq!(Action::DynamicBoost(false).arguments(), ["boost", "stop"]);
     }
 
     #[test]

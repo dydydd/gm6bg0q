@@ -195,7 +195,25 @@ fn verify_readback(action: Action, snapshot: &Snapshot) -> Result<ReadbackCheck,
                 )
             }
         }
-        Action::ResetTdp => {
+        Action::DynamicBoost(start) => {
+            let expected = if start { "active" } else { "inactive" };
+            let actual = &snapshot.boost.powerd.active;
+            if actual == expected {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(expected.to_owned(), actual.clone())
+            }
+        }
+        Action::SetLimits(limits) => {
+            let actual = &snapshot.status;
+            let actual = [actual.pl1, actual.pl2, actual.pl4];
+            if actual == limits.values() {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(format!("{:?} W", limits.values()), format!("{actual:?} W"))
+            }
+        }
+        Action::ResetTdp | Action::ReleaseLimits => {
             let actual = &snapshot.status;
             if actual.pl1 == 0 && actual.pl2 == 0 && actual.pl4 == 0 {
                 Ok(ReadbackCheck::Matched)
@@ -316,6 +334,57 @@ impl<B: Backend> ControlCenter<B> {
         Ok(())
     }
 
+    pub fn power_ready(&self, action: Action) -> Result<(), &'static str> {
+        let snap = self
+            .snapshot
+            .as_ref()
+            .filter(|_| self.snapshot_fresh)
+            .ok_or("等待刷新硬件状态")?;
+        let st = &snap.status;
+        let unit = &snap.boost.powerd;
+        let occupied = [st.pl1, st.pl2, st.pl4] != [0; 3];
+        match action {
+            Action::SetLimits(_) | Action::ReleaseLimits if !snap.limits_available => {
+                return Err("模块未开放功耗覆盖，需 enable_limits=1");
+            }
+            Action::ReleaseLimits if !occupied => return Err("当前没有 CPU 功耗覆盖"),
+            Action::ReleaseLimits => return Ok(()),
+            Action::DynamicBoost(_)
+                if unit.load != "loaded"
+                    || unit.unit_file.starts_with("masked")
+                    || matches!(unit.unit_file.as_str(), "unknown" | "not-found" | "bad") =>
+            {
+                return Err("nvidia-powerd 未加载或被屏蔽");
+            }
+            Action::DynamicBoost(false) => {
+                return if unit.active == "active" {
+                    Ok(())
+                } else {
+                    Err("服务未运行")
+                };
+            }
+            Action::DynamicBoost(true)
+                if snap.boost.dynamic_boost != "Supported"
+                    || snap.boost.gpus.len() != 1
+                    || snap.gpu.dynamic_boost_support != ["Supported"] =>
+            {
+                return Err("需要唯一且支持 Dynamic Boost 的 NVIDIA 显卡");
+            }
+            Action::DynamicBoost(true) | Action::SetLimits(_) => {}
+            _ => return Err("未知功耗操作"),
+        }
+        if occupied || st.manual_active {
+            return Err("请先释放功耗覆盖或手动风扇控制");
+        }
+        if snap.boost.ac_online != Some(true) || snap.gpu.ac_online != Some(true) {
+            return Err("需要接通交流电");
+        }
+        if unit.active != "inactive" {
+            return Err("nvidia-powerd 未停止或状态未知");
+        }
+        Ok(())
+    }
+
     /// First explicit user action: stage the write and show its confirmation.
     pub fn request(&mut self, action: Action) -> Result<(), String> {
         if !self.phase.can_request() {
@@ -326,6 +395,12 @@ impl<B: Backend> ControlCenter<B> {
         }
         if matches!(action, Action::CurveTrial(_)) {
             self.trial_ready()?;
+        }
+        if matches!(
+            action,
+            Action::SetLimits(_) | Action::ReleaseLimits | Action::DynamicBoost(_)
+        ) {
+            self.power_ready(action)?;
         }
         self.phase = WritePhase::Confirming { action };
         Ok(())
@@ -687,6 +762,75 @@ mod tests {
     }
 
     #[test]
+    fn power_controls_verify_readback_and_exclude_each_other() {
+        let (backend, mut center) = center();
+        let limits = Action::SetLimits(Default::default());
+        let start = Action::DynamicBoost(true);
+        let stop = Action::DynamicBoost(false);
+        assert!(center.request(start).is_err());
+        assert!(center.request(limits).is_err());
+        for action in [
+            Action::ReleaseLimits,
+            start,
+            stop,
+            limits,
+            Action::ReleaseLimits,
+        ] {
+            center.request(action).unwrap();
+            center.confirm().unwrap();
+            center.execute_pending().unwrap();
+            assert!(matches!(center.phase(), WritePhase::Success { .. }));
+            if action == start {
+                assert!(center.request(limits).is_err());
+            }
+            if action == limits {
+                assert!(center.request(start).is_err());
+            }
+        }
+        assert_eq!(backend.write_count(), 5);
+        let mut wrong = center.snapshot().unwrap().clone();
+        assert!(verify_readback(start, &wrong).is_err());
+        assert!(verify_readback(limits, &wrong).is_err());
+        wrong.status.pl4 = 100;
+        assert!(verify_readback(Action::ReleaseLimits, &wrong).is_err());
+    }
+
+    #[test]
+    fn reject_power_changes_with_missing_permissions_ac_or_devices() {
+        let (_, mut center) = center();
+        let limits = Action::SetLimits(Default::default());
+        let start = Action::DynamicBoost(true);
+        let mut baseline = mock_snapshot();
+        baseline.status.pl1 = 0;
+        baseline.status.pl2 = 0;
+        baseline.status.pl4 = 0;
+        for index in 0..7 {
+            let mut snap = baseline.clone();
+            match index {
+                0 => snap.boost.ac_online = None,
+                1 => snap.gpu.ac_online = Some(false),
+                2 => snap.status.manual_active = true,
+                3 => snap.boost.powerd.active = "activating".into(),
+                4 => snap.boost.gpus.clear(),
+                5 => snap.boost.powerd.unit_file = "masked-runtime".into(),
+                _ => snap.gpu.dynamic_boost_support.push("Supported".into()),
+            }
+            center.apply_snapshot(Ok(snap));
+            assert!(center.request(start).is_err());
+            if index < 4 {
+                assert!(center.request(limits).is_err());
+            }
+        }
+        baseline.limits_available = false;
+        center.apply_snapshot(Ok(baseline.clone()));
+        assert!(center.request(limits).is_err());
+        baseline.boost.ac_online = Some(false);
+        baseline.boost.powerd.active = "active".into();
+        center.apply_snapshot(Ok(baseline));
+        assert!(center.request(Action::DynamicBoost(false)).is_ok());
+    }
+
+    #[test]
     fn every_target_succeeds_with_the_mock_updated_state() {
         let actions = [
             Action::SetMode(Mode::Turbo),
@@ -723,7 +867,19 @@ mod tests {
                 Action::SetUsbPowerShare(enabled) => {
                     assert_eq!(snapshot.status.usb_powershare, enabled)
                 }
-                Action::ResetTdp => {
+                Action::DynamicBoost(start) => assert_eq!(
+                    snapshot.boost.powerd.active,
+                    if start { "active" } else { "inactive" }
+                ),
+                Action::SetLimits(limits) => assert_eq!(
+                    [
+                        snapshot.status.pl1,
+                        snapshot.status.pl2,
+                        snapshot.status.pl4
+                    ],
+                    limits.values()
+                ),
+                Action::ResetTdp | Action::ReleaseLimits => {
                     assert_eq!(
                         (
                             snapshot.status.pl1,

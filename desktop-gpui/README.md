@@ -77,6 +77,8 @@ GM6BG0Q_MOCK=1 ./target/release/gm6bg0q-center-gpui --check
 ```text
 mode office|balance|turbo
 fan boost|auto
+boost start|stop
+tdp PL1 PL2 100|release
 curve-run CPU GPU 9
 brightness 0..4
 rgb RRGGBB
@@ -87,7 +89,7 @@ usb-powershare on|off
 reset-tdp
 ```
 
-不会从 UI 调用 `fan manual`、任意风扇表、任意 TDP 值、`nvidia-smi -pl` 或 `nvidia-powerd start/stop`。控制台也绝不会自动启用 `nvidia-powerd`。
+性能页允许确认后临时启停 nvidia-powerd，不改变自启。CPU 覆盖限 35–80 W，PL1 不超过 PL2，PL4 固定 100 W。未提供任意风扇表、显卡功耗上限或服务名写入。
 
 - 必须先有一次**成功**的初始读取；刷新失败后旧快照会被标记为陈旧，并阻止新的写入。
 - 每次写入都是独立的显式确认，不会自动重试。
@@ -113,9 +115,12 @@ reset-tdp
 - 确认面板展示固定参数。经 Polkit 授权后，CLI 负责实控，GPUI 暂停刷新。准备与恢复合计约 55 秒，关闭窗口不能保证中断。返回后核对九次采样、控制字节清零信息和新快照的自动模式。
 - 已验证 CLI 单机短测。用户反馈安装 0.3.1-6 后 GPUI 九秒试运行正常，随后只读检查确认手动控制已退出。
 
-## CPU 封装功耗
+## 功耗管理
 
-如果内核允许，控制台读取 `/sys/class/powercap/intel-rapl:0/energy_uj` 的两次采样差值来计算 CPU 封装功耗。本机该文件仅 root 可读；控制台不会为读数提权，而是显示“不可用”及真实原因。在 `--check` 和诊断页都能看到这一状态。
+- 性能页同时绘制两路功耗，约四秒刷新一次。GPU 实际消耗、执行上限、默认值和最大值分别显示。切换 Dynamic Boost 需要二次确认和系统授权，启动前核对交流电、唯一受支持的设备、服务和 CPU 覆盖。只检查服务启停结果，不能从中推断实际增益。
+- 默认仅按普通权限读取 RAPL。若受限，可点击“授权只读 CPU 采样”，使用固定的 `pkexec /usr/bin/gm6bg0q cpu-power`，需要 0.3.1-7 或更新版本。授权后每两秒计算一次封装平均功耗，最多 1800 次。点击停止或关闭窗口后通过管道断开结束，监测不会自动重启。
+- 功耗覆盖要求 `enable_limits=1 enable_writes=1`，默认关闭。仅在接入交流电、nvidia-powerd 已停止、无既有覆盖且风扇未手动接管时设置。要提高 PL1，先提高 PL2。模块核对读回的三项值，关闭窗口不会自动释放。通过“释放覆盖”或 `sudo gm6bg0q tdp release` 退出，并确认三项归零。PL1 是持续限制，短时仍可能更高。PL2、PL4 的独立限功耗效果未验证。
+- 在 RTX 4060 Laptop 与驱动 580.196.11 上，NVML 功耗管理模式和软件请求上限查询返回不支持。当前只展示显卡功耗和服务状态，不发送 `nvidia-smi -pl`。
 
 ## 回滚
 
@@ -129,8 +134,8 @@ reset-tdp
 
 - 实机写入依赖已安装的 `gm6bg0q` 0.1.0-4 或更新版本以及 Polkit 授权对话框；预构建只读预览建议使用 sibling `gm6bg0q` 0.3.1。
 - 真实 RGB 没有可靠回读，界面只显示“上次成功提交”的值，不伪造当前颜色。
-- CPU 封装功耗在非 root 下通常不可用，这是有意的安全限制。
-- 不提供手动风扇表、任意功耗上限或 `nvidia-powerd` 服务控制。
+- 未授权时 CPU 封装功耗可能不可用。
+- 不提供手动风扇表、任意功耗上限或服务自启设置。
 - 测试和 `--check` 不会写入真实硬件，也不会启动 GUI；测试使用 mock、临时文件和 fixtures。
 
 ## 测试

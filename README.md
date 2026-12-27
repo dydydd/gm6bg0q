@@ -6,7 +6,7 @@
 
 ![GPUI 控制中心实机读数](docs/overview.png)
 
-- [GPUI 控制台](desktop-gpui/README.md) 支持性能档位、强冷、键盘背光与单色 RGB、充电策略、Fn 锁和电源选项。自定义风扇曲线支持本地编辑、预览和确认后限时试运行，显卡功耗仅监测。
+- [GPUI 控制台](desktop-gpui/README.md) 支持性能档位、强冷、键盘背光与单色 RGB、充电策略、Fn 锁和电源选项。自定义风扇曲线支持本地编辑、预览和确认后限时试运行，性能页支持实时功耗、受限 CPU 功耗覆盖与临时启停 Dynamic Boost 服务。
 - [实机验证范围](docs/hardware.md) 记录了模式键、BIOS 档位、显卡路由和未验收的功能。
 - [构建与检查](#构建与检查) · [验收和回退](#分阶段验收和回退) · [开源协议与上游来源](NOTICE.md)
 
@@ -148,6 +148,10 @@ GM6BG0Q_MOCK=1 cargo run --locked --manifest-path desktop-gpui/Cargo.toml
 | `./gm6bg0q charge-watch 7200` | 每 15 秒采样当前充电档、交流电、状态、容量及电流。省略秒数只采一次，可在自然充电期间保存输出 |
 | `./gm6bg0q charge-ec` | 可选的特权只读请求。需要 acpi_call 的访问权限，通过 /proc/acpi/call 请求固定的 ECRR 读方法。双读不一致、项目号或充电档不符即拒绝 |
 | `./gm6bg0q lid` 和 `./gm6bg0q lid-events` | 查看挂起成功、失败计数和最近错误，再比对本次开机可见的合盖、开盖、KDE、内核 PM 记录和警告。进入和退出记录只计尝试 |
+
+**功耗监测。** `gm6bg0q boost` 使用 NVIDIA 的 `enforced.power.limit` 读取执行上限。此机 580.196.11 的 `power.limit` 返回 N/A，执行上限与详细报告均为 115 W。默认 115 W、最大 140 W 不代表可以手动调节。本机 NVML 功耗管理模式和软件上限查询均不支持。没有开放 GPU 固定功率写入。
+
+`sudo gm6bg0q cpu-power` 每两秒报告一次 package-0 的平均瓦数，最多 1800 次。GPUI 可按需单独授权此命令，不改变 sysfs 权限。CPU 覆盖与启动 Dynamic Boost 互斥。CPU 覆盖需要交流电和已停止的 nvidia-powerd，释放时无此限制。GPUI 使用 35–80 W 的 PL1、PL2 和固定 100 W 的 PL4。桌面操作与恢复方法见 [功耗管理](desktop-gpui/README.md#功耗管理)。
 
 **服务控制单独触发。** `boost start` 和 `boost stop` 会请求 systemd 临时启动或停止 nvidia-powerd，不设置开机自启。启动要求唯一一块 NVIDIA 卡明确报告支持、交流电在线、服务已加载且未被屏蔽。服务成功运行也需要结合负载和 CPU 策略判断效果。没有写入 nvidia-smi 功率上限。该命令不同于风扇强冷 `fan boost`。参见 [NVIDIA 580 系列说明](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/README/dynamicboost.html)。
 

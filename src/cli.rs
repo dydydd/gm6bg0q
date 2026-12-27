@@ -7,6 +7,7 @@ gm6bg0q check-keys
 gm6bg0q lid
 gm6bg0q lid-events
 gm6bg0q watch-resume [seconds]  (10..3600, 默认 180)
+gm6bg0q cpu-power  (只读 CPU 封装功耗，每两秒一次，最多 1800 次)
 gm6bg0q boost [seconds]  (默认 0 单次, 1..3600)
 gm6bg0q boost start|stop  (显式控制 nvidia-powerd 服务，会改变系统功耗策略)
 gm6bg0q charge-watch [seconds]  (默认 0 单次, 1..86400)
@@ -44,6 +45,7 @@ pub enum Action {
     Lid,
     LidEvents,
     WatchResume(u32),
+    CpuPower,
     Boost(u32),
     BoostService(bool),
     ChargeWatch(u32),
@@ -104,6 +106,7 @@ pub fn parse(args: &[&str]) -> io::Result<Action> {
         ["check-keys"] => CheckKeys,
         ["lid"] => Lid,
         ["lid-events"] => LidEvents,
+        ["cpu-power"] => CpuPower,
         ["boost"] => Boost(0),
         ["boost", "start"] => BoostService(true),
         ["boost", "stop"] => BoostService(false),
@@ -272,6 +275,10 @@ mod tests {
 
     #[test]
     fn read_only_monitor_commands() {
+        assert_eq!(parse(&["cpu-power"]).unwrap(), CpuPower);
+        for arg in ["--persist", "0", "/sys", "start"] {
+            assert!(parse(&["cpu-power", arg]).is_err());
+        }
         assert_eq!(parse(&["boost"]).unwrap(), Boost(0));
         assert_eq!(parse(&["boost", "1"]).unwrap(), Boost(1));
         assert_eq!(parse(&["boost", "3600"]).unwrap(), Boost(3600));

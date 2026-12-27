@@ -99,6 +99,7 @@ pub struct CurveSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub curve_available: bool,
+    pub limits_available: bool,
     pub status: StatusSnapshot,
     pub sensors: SensorsSnapshot,
     pub gpu: GpuSnapshot,
@@ -769,6 +770,7 @@ pub fn parse_snapshot(
 ) -> Result<Snapshot, String> {
     Ok(Snapshot {
         curve_available: false,
+        limits_available: false,
         status: parse_status(status).map_err(|error| format!("status: {error}"))?,
         sensors: parse_sensors(sensors).map_err(|error| format!("sensors: {error}"))?,
         gpu: parse_gpu(gpu).map_err(|error| format!("gpu: {error}"))?,

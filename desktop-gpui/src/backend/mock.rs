@@ -157,7 +157,18 @@ fn apply_mock(snapshot: &mut Snapshot, action: Action) {
         Action::SetFnLock(enabled) => snapshot.status.fn_lock = enabled,
         Action::SetAcAutoBoot(enabled) => snapshot.status.ac_auto_boot = enabled,
         Action::SetUsbPowerShare(enabled) => snapshot.status.usb_powershare = enabled,
-        Action::ResetTdp => {
+        Action::DynamicBoost(start) => {
+            snapshot.boost.powerd.active = if start { "active" } else { "inactive" }.into();
+            snapshot.gpu.powerd_visible = start;
+        }
+        Action::SetLimits(limits) => {
+            [
+                snapshot.status.pl1,
+                snapshot.status.pl2,
+                snapshot.status.pl4,
+            ] = limits.values();
+        }
+        Action::ResetTdp | Action::ReleaseLimits => {
             snapshot.status.pl1 = 0;
             snapshot.status.pl2 = 0;
             snapshot.status.pl4 = 0;
@@ -168,6 +179,7 @@ fn apply_mock(snapshot: &mut Snapshot, action: Action) {
 pub fn mock_snapshot() -> Snapshot {
     Snapshot {
         curve_available: true,
+        limits_available: true,
         status: StatusSnapshot {
             uefi_mode: Some(Mode::Office),
             ec_mode: Mode::Office,

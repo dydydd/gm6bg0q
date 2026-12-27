@@ -110,6 +110,14 @@ fn run_check() -> Result<(), String> {
         println!("gpu_power: unavailable");
     }
     println!(
+        "cpu_limits: {}",
+        if snapshot.limits_available {
+            "available"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
         "curve_control: {}",
         if backend.is_mock() {
             "mock"

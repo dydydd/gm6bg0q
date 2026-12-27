@@ -19,13 +19,15 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         v_flex,
     },
+    prelude::FluentBuilder,
     *,
 };
 
 use crate::{
     backend::{
         Action, Backend, Brightness, ChargeProfile, CliBackend, ControlCenter, MockBackend, Mode,
-        PowerReading, PowerSampler, RgbColor, Snapshot, WritePhase, mock_enabled,
+        PowerReading, PowerSampler, RgbColor, Snapshot, WritePhase, command::CpuLimits,
+        mock_enabled,
     },
     charts::{CurveChart, CurveDrag, CurveGesture, Series, TimeChart},
     curves::Curves,
@@ -93,7 +95,7 @@ impl Page {
     const fn subtitle(self) -> &'static str {
         match self {
             Self::Overview => "实时温度、转速、显卡功耗与 Dynamic Boost",
-            Self::Performance => "办公 / 均衡 / 狂暴，以及临时风扇 Boost",
+            Self::Performance => "性能档位、CPU 功耗、Dynamic Boost 与实时监测",
             Self::Thermal => "分别设置 CPU 和 GPU 的升降温阈值与占空比",
             Self::Lighting => "0–4 级背光与常用颜色",
             Self::System => "充电策略、USB 关机供电、插电自动开机与 Fn 锁",
@@ -149,6 +151,7 @@ pub struct CenterApp {
     backend: AppBackend,
     io_lock: Arc<Mutex<()>>,
     flow: ControlCenter<AppBackend>,
+    limits: CpuLimits,
     power: PowerSampler,
     power_reading: PowerReading,
     history: VecDeque<Sample>,
@@ -176,6 +179,7 @@ impl CenterApp {
             backend: backend.clone(),
             io_lock: Arc::new(Mutex::new(())),
             flow: ControlCenter::new(backend),
+            limits: CpuLimits::default(),
             power: PowerSampler::new(),
             power_reading: PowerReading {
                 watts: None,
@@ -1204,9 +1208,9 @@ impl CenterApp {
                     ))
                     .child(pill(
                         if dynamic == "Supported" || dynamic.contains("支持") {
-                            "Dynamic Boost 可用"
+                            "驱动报告支持"
                         } else {
-                            "Dynamic Boost 受限"
+                            "支持状态待核对"
                         },
                         MINT,
                         MINT,
@@ -1228,14 +1232,14 @@ impl CenterApp {
                         AMBER,
                     ),
                     metric(
-                        "默认功耗",
+                        "默认上限",
                         default
                             .map(|value| format!("{value:.0} W"))
                             .unwrap_or_else(|| "未知".to_owned()),
                         CYAN,
                     ),
                     metric(
-                        "最大功耗",
+                        "最大上限",
                         max.map(|value| format!("{value:.0} W"))
                             .unwrap_or_else(|| "未知".to_owned()),
                         LAVENDER,
@@ -1465,55 +1469,242 @@ impl CenterApp {
                     )),
             );
 
-        let tdp_card = card()
-            .flex_1()
-            .min_w(px(300.0))
-            .border_color(rgb(ROSE).alpha(0.28))
-            .child(section_heading(
-                "TDP 持久化",
-                "仅支持恢复默认，不能自定义功耗",
-            ))
+        let cpu = series_values(&self.history, |s| s.cpu_watt);
+        let gpu = series_values(&self.history, |s| s.gpu_watt);
+        let peak = cpu
+            .iter()
+            .chain(&gpu)
+            .flatten()
+            .copied()
+            .fold(20_f32, f32::max);
+        let graph = TimeChart::new(
+            vec![
+                Series::new("CPU 封装", CYAN, cpu),
+                Series::new("GPU", LAVENDER, gpu),
+            ],
+            0.,
+            (peak / 20.).ceil() * 20.,
+            " W",
+        )
+        .height(116.)
+        .render();
+
+        let monitoring = self.power.monitoring();
+        let monitor = card()
             .child(
                 h_flex()
-                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
                     .gap_3()
-                    .child(metric(
-                        "PL1",
-                        snapshot
-                            .map(|s| tdp_value(s.status.pl1))
-                            .unwrap_or_else(|| "—".to_owned()),
-                        CYAN,
+                    .child(section_heading(
+                        "实时功耗",
+                        if self.backend.is_mock() {
+                            "演示数据，仅保存在内存"
+                        } else {
+                            "每约 4 秒刷新，缺失样本留空"
+                        },
                     ))
-                    .child(metric(
-                        "PL2",
-                        snapshot
-                            .map(|s| tdp_value(s.status.pl2))
-                            .unwrap_or_else(|| "—".to_owned()),
-                        MINT,
-                    ))
-                    .child(metric(
-                        "PL4",
-                        snapshot
-                            .map(|s| tdp_value(s.status.pl4))
-                            .unwrap_or_else(|| "—".to_owned()),
-                        AMBER,
-                    )),
+                    .child(
+                        Button::new("cpu-monitor")
+                            .small()
+                            .secondary()
+                            .label(if monitoring {
+                                "停止 CPU 采样"
+                            } else {
+                                "授权只读 CPU 采样"
+                            })
+                            .disabled(locked || self.backend.is_mock())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.locked() && !this.backend.is_mock() {
+                                    this.power.toggle_monitor();
+                                    this.power_reading = this.power.sample();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
+            .child(graph)
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("恢复默认会清除已保存的 TDP 设置，且无法自动撤销。"),
-            )
-            .child(
-                Button::new("reset-tdp")
-                    .small()
-                    .danger()
-                    .label("重置旧 TDP")
-                    .disabled(locked)
-                    .on_click(cx.listener(|this, _, _, cx| this.stage(Action::ResetTdp, cx))),
+                    .whitespace_normal()
+                    .child(if self.backend.is_mock() {
+                        "演示模式不会请求授权".to_owned()
+                    } else {
+                        self.power_reading.detail.clone()
+                    }),
             );
 
+        let service = snapshot
+            .map(|s| s.boost.powerd.active.as_str())
+            .unwrap_or("unknown");
+        let active = service == "active";
+        let action = Action::DynamicBoost(!active);
+        let db_ready = self.flow.power_ready(action);
+        let telemetry = snapshot.and_then(|s| {
+            if let [gpu] = s.boost.gpus.as_slice() {
+                Some(gpu)
+            } else {
+                None
+            }
+        });
+        let watts = |w: Option<f64>| {
+            w.map(|v| format!("{v:.0} W"))
+                .unwrap_or_else(|| "未知".into())
+        };
+        let dynamic = card()
+            .flex_1()
+            .min_w(px(320.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(section_heading(
+                        "NVIDIA Dynamic Boost",
+                        "临时启停服务，不改变开机设置",
+                    ))
+                    .child(pill(
+                        match service {
+                            "active" => "运行中",
+                            "inactive" => "已停止",
+                            _ => service,
+                        }
+                        .to_owned(),
+                        if active { MINT } else { MUTED },
+                        MUTED,
+                    )),
+            )
+            .child(kv_row(
+                "GPU 当前上限",
+                watts(telemetry.and_then(|g| g.limit_w)),
+            ))
+            .child(kv_row(
+                "默认 / 最大上限",
+                format!(
+                    "{} / {}",
+                    watts(telemetry.and_then(|g| g.default_w)),
+                    watts(telemetry.and_then(|g| g.max_w))
+                ),
+            ))
+            .child(kv_row(
+                "驱动支持",
+                snapshot
+                    .map(|s| s.boost.dynamic_boost.clone())
+                    .unwrap_or_else(|| "未知".into()),
+            ))
+            .child(
+                Button::new("dynamic-boost")
+                    .small()
+                    .secondary()
+                    .label(if active {
+                        "停止 nvidia-powerd"
+                    } else {
+                        "启动 nvidia-powerd"
+                    })
+                    .disabled(locked || db_ready.is_err())
+                    .on_click(cx.listener(move |this, _, _, cx| this.stage(action, cx))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(rgb(if db_ready.is_err() { AMBER } else { MUTED }))
+                    .child(
+                        db_ready
+                            .err()
+                            .unwrap_or("需结合负载观察实际功耗。服务运行并不代表已提升功耗。"),
+                    ),
+            );
+
+        let limits = self.limits;
+        let set = Action::SetLimits(limits);
+        let apply = self.flow.power_ready(set);
+        let release = self.flow.power_ready(Action::ReleaseLimits);
+        let status = snapshot.map(|s| [s.status.pl1, s.status.pl2, s.status.pl4]);
+        let values = status
+            .map(|v| v.map(tdp_value).join(" / "))
+            .unwrap_or_else(|| "未知".into());
+        let tdp = card()
+            .flex_1()
+            .min_w(px(320.))
+            .child(section_heading(
+                "CPU 功耗覆盖",
+                "PL1 持续限制，PL2 不低于 PL1。范围 35–80 W。",
+            ))
+            .child(kv_row("当前 PL1 / PL2 / PL4", values))
+            .children(["PL1", "PL2"].into_iter().enumerate().map(|(i, label)| {
+                let minus = limits.step(i, -1);
+                let plus = limits.step(i, 1);
+                let adjust = |this: &mut Self, next: Option<CpuLimits>, cx: &mut Context<Self>| {
+                    if !this.locked()
+                        && let Some(v) = next
+                    {
+                        this.limits = v;
+                        cx.notify();
+                    }
+                };
+                field_group(
+                    label,
+                    format!("{} W", limits.values()[i]),
+                    if i == 0 { CYAN } else { MINT },
+                    format!("pl-{i}-minus"),
+                    format!("pl-{i}-plus"),
+                    locked || minus.is_none(),
+                    locked || plus.is_none(),
+                    cx,
+                    move |this, cx| adjust(this, minus, cx),
+                    move |this, cx| adjust(this, plus, cx),
+                )
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("apply-limits")
+                            .small()
+                            .primary()
+                            .label("应用覆盖")
+                            .disabled(locked || apply.is_err())
+                            .on_click(cx.listener(move |this, _, _, cx| this.stage(set, cx))),
+                    )
+                    .child(
+                        Button::new("release-limits")
+                            .small()
+                            .secondary()
+                            .label("释放覆盖")
+                            .disabled(locked || release.is_err())
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.stage(Action::ReleaseLimits, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(rgb(if apply.is_err() { AMBER } else { MUTED }))
+                    .child(
+                        apply
+                            .err()
+                            .unwrap_or("PL4 固定 100 W。短时功耗仍可能高于 PL1。"),
+                    ),
+            )
+            .when(
+                matches!(status, Some([35, 35, 215] | [80, 80, 215] | [95, 95, 215])),
+                |card| {
+                    card.child(
+                        Button::new("reset-tdp")
+                            .small()
+                            .danger()
+                            .label("清除旧版功耗覆盖")
+                            .disabled(locked)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.stage(Action::ResetTdp, cx)),
+                            ),
+                    )
+                },
+            );
         v_flex()
             .gap_5()
             .child(mode_cards)
@@ -1522,21 +1713,11 @@ impl CenterApp {
                     .flex_wrap()
                     .items_stretch()
                     .gap_4()
-                    .child(fan_card)
-                    .child(tdp_card),
+                    .child(tdp)
+                    .child(dynamic),
             )
-            .child(
-                card()
-                    .child(section_heading("安全边界", "控制中心不会执行以下操作"))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(bullet("手动控制风扇或写入任意风扇转速"))
-                            .child(bullet("修改显卡功耗上限"))
-                            .child(bullet("启动、停止或自动启用 nvidia-powerd"))
-                            .child(bullet("执行任意命令或拼接系统参数")),
-                    ),
-            )
+            .child(monitor)
+            .child(fan_card)
             .into_any_element()
     }
 
@@ -2280,7 +2461,7 @@ impl CenterApp {
                     .border_color(rgb(BORDER))
                     .child(icon(IconName::Shield, MINT, 16.0))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                            "nvidia-powerd：{} · 控制台不会修改此服务。",
+                            "nvidia-powerd  {}  ·  可在性能页临时启停。",
                             powerd
                                 .map(|powerd| format!(
                                     "{} / {} / {}",
@@ -2304,62 +2485,56 @@ impl CenterApp {
             .clone()
             .or_else(|| self.flow.last_error().map(str::to_owned));
 
-        let status_card =
-            card()
-                .flex_1()
-                .min_w(px(330.0))
-                .child(section_heading(
-                    "CPU 封装功耗",
-                    "AMD CPU · 内核 RAPL 采样",
-                ))
-                .child(
-                    h_flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_3xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(power_color))
-                                .child(self.power_reading.display_watts()),
-                        )
-                        .child(pill(
-                            if self.power_reading.watts.is_some() {
-                                "可用"
-                            } else {
-                                "不可用"
-                            },
-                            power_color,
-                            power_color,
-                        )),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(self.power_reading.detail.clone()),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(
-                            "RAPL 计数器：/sys/class/powercap/intel-rapl:0/energy_uj（内核沿用 intel-rapl 名称）；需要 root 时不会提权",
-                        ),
-                )
-                .child(
-                    Button::new("diag-refresh")
-                        .small()
-                        .secondary()
-                        .icon(IconName::RefreshCw)
-                        .label("立即刷新")
-                        .disabled(self.refreshing || self.locked())
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                );
+        let status_card = card()
+            .flex_1()
+            .min_w(px(330.0))
+            .child(section_heading("CPU 封装功耗", "AMD CPU · 内核 RAPL 采样"))
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_3xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(power_color))
+                            .child(self.power_reading.display_watts()),
+                    )
+                    .child(pill(
+                        if self.power_reading.watts.is_some() {
+                            "可用"
+                        } else {
+                            "不可用"
+                        },
+                        power_color,
+                        power_color,
+                    )),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.power_reading.detail.clone()),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("RAPL 计数器默认只允许 root 读取。可在性能页授权只读采样。"),
+            )
+            .child(
+                Button::new("diag-refresh")
+                    .small()
+                    .secondary()
+                    .icon(IconName::RefreshCw)
+                    .label("立即刷新")
+                    .disabled(self.refreshing || self.locked())
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+            );
 
         let connection_card = card()
             .flex_1()
@@ -3012,14 +3187,6 @@ fn field_group(
         .child(value_cell(value, color))
         .child(value_stepper(plus_id, "+", plus_disabled, cx, on_plus))
         .into_any_element()
-}
-
-fn bullet(text: &'static str) -> Div {
-    h_flex()
-        .gap_2()
-        .items_start()
-        .child(div().text_xs().text_color(rgb(MINT)).child("•"))
-        .child(div().text_xs().text_color(rgb(MUTED)).child(text))
 }
 
 fn yes_no(value: bool) -> &'static str {
