@@ -160,7 +160,7 @@ fn verify_readback(action: Action, snapshot: &Snapshot) -> Result<ReadbackCheck,
                 )
             }
         }
-        Action::SetRgb(_) => Ok(ReadbackCheck::WriteOnly),
+        Action::SetRgb(_) | Action::RgbEffect(_) => Ok(ReadbackCheck::WriteOnly),
         Action::SetCharge(expected) => {
             let actual = snapshot.status.charge;
             if actual == expected {
@@ -431,6 +431,14 @@ impl<B: Backend> ControlCenter<B> {
         if !self.snapshot_fresh || self.snapshot.is_none() {
             return Err("没有可用的最新状态快照，已阻止写入；请先成功刷新后再试".to_owned());
         }
+        if matches!(action, Action::RgbEffect(_))
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| s.status.brightness.get() == 0 || s.status.manual_active)
+        {
+            return Err("请先开启背光并退出手动风扇控制".into());
+        }
         if matches!(action, Action::CurveTrial(_)) {
             self.trial_ready()?;
         }
@@ -571,6 +579,27 @@ mod tests {
         let mut center = ControlCenter::new(backend.clone());
         center.refresh().expect("initial read");
         (backend, center)
+    }
+
+    #[test]
+    fn rgb_session_requires_light_and_automatic_fans_and_is_write_only() {
+        let (backend, mut center) = center();
+        let action = Action::RgbEffect(
+            crate::effects::Effect::new(crate::effects::Pattern::Cycle, 0xff00ff, 0xff, 24)
+                .unwrap(),
+        );
+        center.snapshot.as_mut().unwrap().status.brightness = Brightness::new(0).unwrap();
+        assert!(center.request(action).is_err());
+        center.snapshot.as_mut().unwrap().status.brightness = Brightness::new(2).unwrap();
+        center.snapshot.as_mut().unwrap().status.manual_active = true;
+        assert!(center.request(action).is_err());
+        assert_eq!(backend.write_count(), 0);
+        center.refresh().unwrap();
+        center.request(action).unwrap();
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
+        assert_eq!(backend.write_count(), 1);
     }
 
     #[test]
@@ -931,6 +960,7 @@ mod tests {
                 Action::SetMode(mode) => assert_eq!(snapshot.status.ec_mode, mode),
                 Action::SetBoost(enabled) => assert_eq!(snapshot.status.boost, enabled),
                 Action::SetBrightness(level) => assert_eq!(snapshot.status.brightness, level),
+                Action::RgbEffect(e) => assert_eq!(snapshot.status.rgb.unwrap().get(), e.base()),
                 Action::SetRgb(rgb) => assert_eq!(snapshot.status.rgb, Some(rgb)),
                 Action::SetCharge(profile) => assert_eq!(snapshot.status.charge, profile),
                 Action::SetFnLock(enabled) => assert_eq!(snapshot.status.fn_lock, enabled),

@@ -4,6 +4,19 @@
 //! only renders snapshots, stages validated actions and keeps the refresh loop
 //! outside the render pass.
 
+use crate::effects::{Effect, Pattern};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+impl Pattern {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Breathe => "呼吸",
+            Self::Fade => "双色渐变",
+            Self::Cycle => "循环变色",
+        }
+    }
+}
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -97,7 +110,7 @@ impl Page {
             Self::Overview => "实时温度、转速、显卡功耗与 Dynamic Boost",
             Self::Performance => "性能档位、CPU 功耗、Dynamic Boost 与实时监测",
             Self::Thermal => "分别设置 CPU 和 GPU 的升降温阈值与占空比",
-            Self::Lighting => "0–4 级背光与常用颜色",
+            Self::Lighting => "单区动态灯效、背光与常用颜色",
             Self::System => "充电策略、USB 关机供电、插电自动开机与 Fn 锁",
             Self::Diagnostics => "连接状态、CPU 封装功耗与读取信息",
         }
@@ -159,6 +172,10 @@ pub struct CenterApp {
     refreshing: bool,
     last_success: Option<Instant>,
     last_attempt_error: Option<String>,
+    effect_pattern: Pattern,
+    effect_colors: [u32; 2],
+    preview: Option<(Effect, Instant)>,
+    effect_stop: Arc<AtomicBool>,
     pending_rgb: Option<RgbColor>,
     last_applied_rgb: Option<RgbColor>,
     pending_brightness: Option<u8>,
@@ -190,6 +207,10 @@ impl CenterApp {
             refreshing: true,
             last_success: None,
             last_attempt_error: None,
+            effect_pattern: Pattern::Breathe,
+            effect_colors: [0x22d3ee, 0xfb7185],
+            preview: None,
+            effect_stop: Arc::new(AtomicBool::new(false)),
             pending_rgb: None,
             last_applied_rgb: None,
             pending_brightness: None,
@@ -368,6 +389,7 @@ impl CenterApp {
             cx.notify();
             return;
         }
+        self.preview = None;
         self.curve_drag = None;
         match self.flow.request(action) {
             Ok(()) => {
@@ -415,13 +437,27 @@ impl CenterApp {
         };
         let backend = self.backend.clone();
         let io_lock = self.io_lock.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.effect_stop = stop.clone();
         cx.spawn(async move |weak, cx| {
             let write_backend = backend.clone();
             let write_lock = io_lock.clone();
             let write = cx
                 .background_spawn(async move {
                     let _guard = write_lock.lock().unwrap_or_else(|error| error.into_inner());
-                    write_backend.apply(&action)
+                    if let Action::RgbEffect(effect) = action {
+                        if write_backend.is_mock() {
+                            let started = Instant::now();
+                            while !stop.load(Ordering::Acquire)
+                                && started.elapsed().as_secs() < u64::from(effect.seconds())
+                            {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        write_backend.apply_session(&action, &stop)
+                    } else {
+                        write_backend.apply(&action)
+                    }
                 })
                 .await;
             let read_backend = backend;
@@ -448,7 +484,11 @@ impl CenterApp {
                 }
 
                 if matches!(this.flow.phase(), WritePhase::Success { .. }) {
-                    if let Action::SetRgb(rgb) = action {
+                    if let Some(rgb) = match action {
+                        Action::SetRgb(rgb) => Some(rgb),
+                        Action::RgbEffect(e) => RgbColor::new(e.base()).ok(),
+                        _ => None,
+                    } {
                         // Write-only: this is the last submitted value, not a
                         // device read.
                         this.last_applied_rgb = Some(rgb);
@@ -2023,6 +2063,42 @@ impl CenterApp {
             .into_any_element()
     }
 
+    fn toggle_preview(&mut self, effect: Effect, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let start = Instant::now();
+        self.preview = Some((effect, start));
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if weak
+                    .update(cx, |this, cx| {
+                        if this.preview != Some((effect, start)) {
+                            return false;
+                        }
+                        let running = start.elapsed().as_secs() < u64::from(effect.seconds())
+                            && this.page == Page::Lighting;
+                        if !running {
+                            this.preview = None;
+                        }
+                        cx.notify();
+                        running
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn page_lighting(&self, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = self.snapshot();
         let locked = self.locked();
@@ -2035,7 +2111,12 @@ impl CenterApp {
             selection.unwrap_or_else(|| RgbColor::new(0x22d3ee).expect("valid default"));
         let last_applied = self.last_applied_rgb;
 
-        let keyboard = keyboard_visual(selected_rgb, brightness);
+        let preview = self.preview.is_some();
+        let selected_rgb = self
+            .preview
+            .and_then(|(e, start)| RgbColor::new(e.frame(start.elapsed().as_millis() as u64)).ok())
+            .unwrap_or(selected_rgb);
+        let keyboard = keyboard_visual(selected_rgb, if preview { 4 } else { brightness });
 
         let brightness_buttons = h_flex().gap_2().children((0..=4_u8).map(|level| {
             let active = level == brightness;
@@ -2081,6 +2162,118 @@ impl CenterApp {
             ("纯白", 0xf8fafc),
             ("暖橙", 0xfb923c),
         ];
+        let pattern = self.effect_pattern;
+        let [base, second] = self.effect_colors;
+        let effect = Effect::new(pattern, base, second, 24);
+        let ready = current_brightness > 0 && snapshot.is_some_and(|s| !s.status.manual_active);
+        let hint = if effect.is_none() {
+            "渐变需要两种不同的颜色"
+        } else if !ready {
+            "仅可预览 · 请开启背光并退出手动风扇"
+        } else {
+            "单区同步 · 12 秒一轮 · 正常结束回到基色"
+        };
+        let colors = |index: usize| {
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(if index == 0 {
+                    "基色"
+                } else {
+                    "渐变至"
+                }))
+                .children(swatches.into_iter().map(|(_, color)| {
+                    div()
+                        .id(format!("effect-{index}-{color:x}"))
+                        .size(px(19.))
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .border_2()
+                        .border_color(rgb(if color == self.effect_colors[index] {
+                            TEXT
+                        } else {
+                            BORDER
+                        }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.locked() {
+                                this.preview = None;
+                                this.effect_colors[index] = color;
+                                cx.notify();
+                            }
+                        }))
+                }))
+        };
+        let effects = card()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(section_heading("动态灯效", hint))
+                    .child(h_flex().gap_2().children(
+                        [Pattern::Breathe, Pattern::Fade, Pattern::Cycle].map(|kind| {
+                            let button = Button::new(kind.name())
+                                .small()
+                                .label(kind.label())
+                                .disabled(locked);
+                            (if pattern == kind {
+                                button.primary()
+                            } else {
+                                button.secondary()
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.preview = None;
+                                    this.effect_pattern = kind;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(colors(0))
+                            .when(pattern == Pattern::Fade, |v| v.child(colors(1))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("preview-effect")
+                                    .small()
+                                    .secondary()
+                                    .disabled(locked || effect.is_none())
+                                    .label(if preview { "停止预览" } else { "仅预览" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(e) = effect {
+                                            this.toggle_preview(e, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("apply-effect")
+                                    .small()
+                                    .primary()
+                                    .disabled(locked || !ready || effect.is_none())
+                                    .label("运行 24 秒")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(e) = effect {
+                                            this.stage(Action::RgbEffect(e), cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
         let swatch_row = h_flex()
             .flex_wrap()
             .gap_3()
@@ -2135,6 +2328,7 @@ impl CenterApp {
                     )
                     .child(keyboard),
             )
+            .child(effects)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -2892,7 +3086,7 @@ impl CenterApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT))
-                                    .child(if matches!(action,Action::CurveTrial(_)) { "正在准备、试运行或恢复自动调速，期间暂停刷新…" } else { "正在执行并重新读取状态…" }),
+                                    .child(if matches!(action,Action::CurveTrial(_)) { "正在准备、试运行或恢复自动调速，期间暂停刷新…" } else if matches!(action,Action::RgbEffect(_)) {"等待授权或正在运行灯效 · 暂停刷新"} else { "正在执行并重新读取状态…" }),
                             )
                             .child(
                                 div()
@@ -2901,6 +3095,9 @@ impl CenterApp {
                                     .child(action.summary()),
                             ),
                     )
+                    .when(matches!(action,Action::RgbEffect(_)),|row|row.child(
+                        Button::new("stop-effect").small().secondary().label(if self.effect_stop.load(Ordering::Acquire){"正在停止"}else{"停止灯效"})
+                        .on_click(cx.listener(|this,_,_,cx|{this.effect_stop.store(true,Ordering::Release);cx.notify();}))))
                     .into_any_element(),
             ),
             WritePhase::Success { action, message } => Some(
@@ -3415,4 +3612,10 @@ fn keyboard_visual(color: RgbColor, brightness: u8) -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+impl Drop for CenterApp {
+    fn drop(&mut self) {
+        self.effect_stop.store(true, Ordering::Release);
+    }
 }

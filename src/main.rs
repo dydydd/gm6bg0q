@@ -4,6 +4,7 @@ mod charge_watch;
 mod cli;
 mod cpu_power;
 mod curve;
+mod effects;
 mod gpu;
 mod health;
 mod keycheck;
@@ -15,6 +16,7 @@ mod pad;
 mod padstate;
 mod persist;
 mod policy;
+mod rgb_effect;
 #[cfg(test)]
 mod tests;
 use cli::{Action, HELP};
@@ -286,6 +288,13 @@ fn main() -> io::Result<()> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "参数无效"))
     };
     match action {
+        Action::RgbPreview(effect) => {
+            outln!("预览 {}", effect.arguments().join(" "));
+            for ms in (0..=u64::from(effect.seconds()) * 1000).step_by(500) {
+                outln!("{ms} ms #{:06x}", effect.frame(ms));
+            }
+            return Ok(());
+        }
         Action::Policy => return policy::report(),
         Action::Check => return health::check(),
         Action::CheckKeys => return keycheck::watch(),
@@ -405,6 +414,12 @@ fn main() -> io::Result<()> {
     if fs::read_to_string(WRITES)?.trim() != "Y" {
         return Err(io::Error::other("内核模块为只读模式"));
     }
+    if let Action::RgbEffect(effect, session) = action {
+        return rgb_effect::run(&dev, effect, session);
+    }
+    let _rgb = matches!(action, Action::Set("rgb", _))
+        .then(|| lock("gm6bg0q-rgb.lock"))
+        .transpose()?;
     let _guard = lock("gm6bg0q.lock")?;
     match action {
         Action::Touchpad(Some("restore")) => {

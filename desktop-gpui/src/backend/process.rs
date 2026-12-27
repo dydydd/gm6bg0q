@@ -9,6 +9,12 @@
 //! path.
 
 use std::{env, ffi::OsStr, io, path::PathBuf, process::Command};
+use std::{
+    io::{Read, Write},
+    process::{Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 #[cfg(test)]
 use super::cli_path::DEFAULT_CLI;
@@ -43,6 +49,51 @@ pub fn write_command(action: &Action) -> (PathBuf, Vec<String>) {
 /// Mock mode is opt-in and requires the exact documented value `1`.
 pub fn mock_enabled() -> bool {
     env::var_os("GM6BG0Q_MOCK").as_deref() == Some(OsStr::new("1"))
+}
+
+// Do not queue a start byte while Polkit might still be asking for credentials.
+// The child emits a fixed greeting after authorization and only then accepts 1.
+// A closed pipe cancels the run even if the window's process disappears.
+fn session_output(command: &mut Command, stop: &AtomicBool) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let mut greeting = [0; 10];
+    let ready = child
+        .stdout
+        .as_mut()
+        .expect("piped stdout")
+        .read_exact(&mut greeting)
+        .is_ok()
+        && &greeting == b"RGB_READY\n";
+    let started = ready && !stop.load(Ordering::Acquire) && input.write_all(&[1]).is_ok();
+    if started {
+        while !stop.load(Ordering::Acquire) && child.try_wait()?.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    if !started && stop.load(Ordering::Acquire) {
+        return Err(io::Error::other("授权期间已取消灯效"));
+    }
+    if !started && output.status.success() {
+        return Err(io::Error::other("灯效会话未就绪"));
+    }
+    Ok(output)
+}
+
+fn supports_extended_actions(help: &str) -> bool {
+    [
+        "gm6bg0q cpu-power ",
+        "gm6bg0q mux set ",
+        "gm6bg0q rgb-preview|rgb-effect ",
+    ]
+    .iter()
+    .all(|prefix| help.lines().any(|line| line.starts_with(prefix)))
 }
 
 impl CliBackend {
@@ -110,20 +161,40 @@ impl CliBackend {
         String::from_utf8(output.stdout).map_err(|_| "gm6bg0q 输出不是有效 UTF-8 文本".to_owned())
     }
 
-    fn run_write(&self, action: &Action) -> Result<String, String> {
+    fn run_write(&self, action: &Action, stop: &AtomicBool) -> Result<String, String> {
+        if matches!(
+            action,
+            Action::RgbEffect(_)
+                | Action::SetLimits(_)
+                | Action::ReleaseLimits
+                | Action::DynamicBoost(_)
+                | Action::SetMux(_)
+        ) {
+            let help = Command::new(INSTALLED_CLI)
+                .arg("--help")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !help.status.success()
+                || !supports_extended_actions(&String::from_utf8_lossy(&help.stdout))
+            {
+                return Err("请先升级 /usr/bin/gm6bg0q 至配套版本，再重新操作".into());
+            }
+        }
         let (program, arguments) = write_command(action);
-        let output = Command::new(&program)
-            .args(&arguments)
-            .output()
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    format!(
-                        "找不到 Polkit 授权程序 {PKEXEC}；写入必须由已安装的 {INSTALLED_CLI} 完成"
-                    )
-                } else {
-                    format!("调用 {PKEXEC} 失败：{error}")
-                }
-            })?;
+        let mut command = Command::new(&program);
+        command.args(&arguments);
+        let output = if matches!(action, Action::RgbEffect(_)) {
+            session_output(&mut command, stop)
+        } else {
+            command.output()
+        }
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                format!("找不到 Polkit 授权程序 {PKEXEC}；写入必须由已安装的 {INSTALLED_CLI} 完成")
+            } else {
+                format!("调用 {PKEXEC} 失败：{error}")
+            }
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -296,7 +367,13 @@ impl Backend for CliBackend {
         if self.mock {
             return Ok(format!("mock: {}", action.summary()));
         }
-        self.run_write(action)
+        self.run_write(action, &AtomicBool::new(false))
+    }
+    fn apply_session(&self, action: &Action, stop: &AtomicBool) -> Result<String, String> {
+        if self.mock {
+            return self.apply(action);
+        }
+        self.run_write(action, stop)
     }
 
     fn cli_description(&self) -> String {
@@ -507,5 +584,70 @@ mod tests {
     fn default_constants_are_absolute() {
         assert_eq!(DEFAULT_CLI, INSTALLED_CLI);
         assert_eq!(PKEXEC, "/usr/bin/pkexec");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::effects::{Effect, Pattern};
+
+    #[test]
+    fn old_cli_cannot_enter_extended_write_path() {
+        let help =
+            "gm6bg0q cpu-power (read)\ngm6bg0q mux set MODE\ngm6bg0q rgb-preview|rgb-effect NAME";
+        assert!(supports_extended_actions(help));
+        for cmd in ["cpu-power", "mux set", "rgb-effect"] {
+            assert!(!supports_extended_actions(&help.replace(cmd, "missing")));
+        }
+    }
+
+    #[test]
+    fn fixed_path_and_stop_before_authorization() {
+        let action = Action::RgbEffect(Effect::new(Pattern::Fade, 0xff0000, 0x00ff00, 24).unwrap());
+        assert_eq!(
+            write_command(&action),
+            (
+                PKEXEC.into(),
+                [
+                    INSTALLED_CLI,
+                    "rgb-effect",
+                    "fade",
+                    "ff0000",
+                    "00ff00",
+                    "24",
+                    "--session"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+        let mut fake = Command::new("python3");
+        fake.args([
+            "-I",
+            "-c",
+            "import sys; print('RGB_READY',flush=True); assert not sys.stdin.buffer.read()",
+        ]);
+        assert!(
+            session_output(&mut fake, &AtomicBool::new(true))
+                .unwrap_err()
+                .to_string()
+                .contains("已取消")
+        );
+    }
+    #[test]
+    fn stop_closes_session_and_eof_reaches_child() {
+        let stop = AtomicBool::new(false);
+        let mut fake = Command::new("python3");
+        fake.args(["-I","-c","import sys,signal; signal.alarm(4); print('RGB_READY',flush=True); assert sys.stdin.buffer.read(1)==bytes([1]); assert not sys.stdin.buffer.read(); print('ended')"]);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                stop.store(true, Ordering::Release);
+            });
+            let output = session_output(&mut fake, &stop).unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"ended\n");
+        });
     }
 }

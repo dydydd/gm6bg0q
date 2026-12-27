@@ -33,6 +33,7 @@ gm6bg0q touchpad status|restore
 gm6bg0q touchpad on|off|toggle [--persist]
 gm6bg0q brightness 0..4
 gm6bg0q rgb RRGGBB
+gm6bg0q rgb-preview|rgb-effect breathe|fade|cycle RRGGBB RRGGBB seconds  (5..120 秒)
 gm6bg0q reset-tdp";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub enum Action {
     Mode(Option<u8>, bool),
     Restore,
     Listen(bool),
+    RgbEffect(crate::effects::Effect, bool),
+    RgbPreview(crate::effects::Effect),
     Set(&'static str, u32),
 }
 
@@ -210,6 +213,41 @@ pub fn parse(args: &[&str]) -> io::Result<Action> {
         ["fn-lock", "off"] => Set("fn_lock", 0),
         ["brightness", v] if v.len() == 1 && matches!(v.as_bytes()[0], b'0'..=b'4') => {
             Set("brightness", u32::from(v.as_bytes()[0] - b'0'))
+        }
+        [
+            cmd @ ("rgb-preview" | "rgb-effect"),
+            pattern,
+            a,
+            b,
+            t,
+            tail @ ..,
+        ] => {
+            use crate::effects::{Effect, Pattern};
+            let pattern = match *pattern {
+                "breathe" => Pattern::Breathe,
+                "fade" => Pattern::Fade,
+                "cycle" => Pattern::Cycle,
+                _ => return Err(invalid()),
+            };
+            let color = |s: &str| {
+                if s.len() != 6 || !s.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Err(invalid());
+                }
+                u32::from_str_radix(s, 16).map_err(|_| invalid())
+            };
+            let effect = Effect::new(
+                pattern,
+                color(a)?,
+                color(b)?,
+                decimal(t).ok_or_else(invalid)?,
+            )
+            .ok_or_else(invalid)?;
+            match (*cmd, tail) {
+                ("rgb-preview", []) => RgbPreview(effect),
+                ("rgb-effect", []) => RgbEffect(effect, false),
+                ("rgb-effect", ["--session"]) => RgbEffect(effect, true),
+                _ => return Err(invalid()),
+            }
         }
         ["rgb", v] if v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
             let rgb = u32::from_str_radix(v, 16).map_err(|_| invalid())?;
@@ -495,6 +533,35 @@ mod tests {
             &["tdp", "4294967296", "80", "100"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn effect_allowlist() {
+        for name in ["cycle", "fade", "breathe"] {
+            let args = ["rgb-effect", name, "22d3ee", "fb7185", "24"];
+            let RgbEffect(effect, false) = parse(&args).unwrap() else {
+                panic!()
+            };
+            assert_eq!(effect.arguments(), args);
+            let mut session = args.to_vec();
+            session.push("--session");
+            assert_eq!(parse(&session).unwrap(), RgbEffect(effect, true));
+            session[0] = "rgb-preview";
+            assert!(parse(&session).is_err());
+            assert_eq!(parse(&session[..5]).unwrap(), RgbPreview(effect));
+        }
+        for (i, value) in [
+            (1, "wave"),
+            (2, "+ff000"),
+            (3, "000000"),
+            (4, "121"),
+            (4, "024"),
+            (5, "--persist"),
+        ] {
+            let mut args = ["rgb-effect", "cycle", "ffffff", "abcdef", "12", "--session"];
+            args[i] = value;
+            assert!(parse(&args).is_err());
         }
     }
 }

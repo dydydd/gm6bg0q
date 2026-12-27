@@ -8,6 +8,8 @@ mod app;
 mod backend;
 mod charts;
 mod curves;
+#[path = "../../src/effects.rs"]
+mod effects;
 
 use std::{env, process::ExitCode, time::Duration};
 

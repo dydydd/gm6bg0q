@@ -204,6 +204,7 @@ pub enum Action {
     SetBoost(bool),
     SetBrightness(Brightness),
     SetRgb(RgbColor),
+    RgbEffect(crate::effects::Effect),
     SetCharge(ChargeProfile),
     SetFnLock(bool),
     SetAcAutoBoot(bool),
@@ -231,6 +232,11 @@ impl Action {
             Self::SetMode(mode) => pair("mode", mode.cli()),
             Self::SetBoost(enabled) => pair("fan", if enabled { "boost" } else { "auto" }),
             Self::SetBrightness(level) => vec!["brightness".to_owned(), level.to_string()],
+            Self::RgbEffect(effect) => {
+                let mut args = effect.arguments();
+                args.push("--session".into());
+                args
+            }
             Self::SetRgb(rgb) => vec!["rgb".to_owned(), rgb.hex()],
             Self::SetCharge(profile) => pair("charge", profile.cli()),
             Self::SetFnLock(enabled) => pair("fn-lock", if enabled { "on" } else { "off" }),
@@ -268,6 +274,12 @@ impl Action {
             Self::SetBoost(true) => "临时开启风扇 Boost".to_owned(),
             Self::SetBoost(false) => "恢复风扇自动控制".to_owned(),
             Self::SetBrightness(level) => format!("设置键盘背光为 {level} 档"),
+            Self::RgbEffect(effect) => format!(
+                "单区灯效 · {} · {} 秒 · 结束色 #{:06x}",
+                effect.pattern.label(),
+                effect.seconds(),
+                effect.base()
+            ),
             Self::SetRgb(rgb) => format!("设置键盘 RGB 为 #{}", rgb.hex()),
             Self::SetCharge(profile) => format!("切换充电策略为「{}」", profile.label()),
             Self::SetFnLock(true) => "开启 Fn 锁".to_owned(),
@@ -288,7 +300,9 @@ impl Action {
     }
 
     pub fn confirmation_body(self) -> &'static str {
-        if matches!(self, Self::SetMux(_)) {
+        if matches!(self, Self::RgbEffect(_)) {
+            "整块键盘同步变色。正常停止或到时会提交指定基色。无法读取原色，出错时立即停写，可能停在中间色。"
+        } else if matches!(self, Self::SetMux(_)) {
             "将备份并写入 UEFI 图形模式。Linux 写入尚未实机验收，有黑屏风险。保持供电，确认能进入 BIOS 恢复。不会自动重启。"
         } else if matches!(self, Self::SetLimits(_)) {
             "仅在接通电源且 Dynamic Boost 服务停止时应用。覆盖会保留到主动释放或驱动清理，关闭控制台不会释放。PL2、PL4 的短时限制效果未确认。"
@@ -313,6 +327,7 @@ impl Action {
             Self::SetBoost(_) => "fan",
             Self::SetBrightness(_) => "brightness",
             Self::SetRgb(_) => "rgb",
+            Self::RgbEffect(_) => "rgb-effect",
             Self::SetCharge(_) => "charge",
             Self::SetFnLock(_) => "fn-lock",
             Self::SetAcAutoBoot(_) => "ac-auto-boot",

@@ -153,6 +153,7 @@ fn apply_mock(snapshot: &mut Snapshot, action: Action) {
             };
         }
         Action::SetBrightness(level) => snapshot.status.brightness = level,
+        Action::RgbEffect(e) => snapshot.status.rgb = super::RgbColor::new(e.base()).ok(),
         Action::SetRgb(rgb) => snapshot.status.rgb = Some(rgb),
         Action::SetCharge(profile) => snapshot.status.charge = profile,
         Action::SetFnLock(enabled) => snapshot.status.fn_lock = enabled,
