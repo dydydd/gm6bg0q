@@ -7,6 +7,7 @@
 ![GPUI 控制中心实机读数](docs/overview.png)
 
 - [GPUI 控制台](desktop-gpui/README.md) 支持性能档位、强冷、键盘背光与单区动态 RGB、充电策略、Fn 锁和电源选项。自定义风扇曲线支持本地编辑、预览和确认后限时试运行，性能页支持实时功耗、受限 CPU 功耗覆盖与临时启停 Dynamic Boost 服务。
+- [Arch 用户仓库候选包](packaging/aur/README.md) 提供固定源归档的 DKMS 和 GPUI 构建配方，可本地构建，尚未发布到 AUR。
 - [实机验证范围](docs/hardware.md) 记录了模式键、BIOS 档位、显卡路由和未验收的功能。
 - [构建与检查](#构建与检查) · [验收和回退](#分阶段验收和回退) · [开源协议与上游来源](NOTICE.md)
 

@@ -1,0 +1,49 @@
+# Maintainer: GM6BG0Q contributors
+pkgname=gm6bg0q-center-gpui
+pkgver=0.2.0
+pkgrel=5
+pkgdesc='GPUI control center for MECHREVO GM6BG0Q laptops'
+arch=('x86_64')
+url='https://github.com/dydydd/gm6bg0q'
+license=('GPL-3.0-only')
+depends=('gm6bg0q-cli>=0.3.1-7' 'glibc' 'gcc-libs' 'fontconfig' 'freetype2'
+         'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland' 'polkit')
+makedepends=('cargo' 'clang' 'libxi' 'libxrandr' 'vulkan-headers' 'python' 'desktop-file-utils')
+optdepends=('noto-fonts-cjk: Chinese labels' 'xorg-xwayland: X11 fallback on Wayland')
+options=('!strip' '!debug' '!lto')
+_commit=a09ec594a553722e1f1259bf6dc6917df80204b5
+source=("gm6bg0q-$_commit.tar.gz::https://codeload.github.com/dydydd/gm6bg0q/tar.gz/$_commit")
+sha256sums=('1ef29bdc3f74c4e7f06d7e26bae2dd2f6e8f1d2b30b086ed042c6dfe87164aab')
+
+prepare() {
+  local version
+  version=$("${RUSTC:-rustc}" --version | cut -d' ' -f2)
+  if [[ -z "$version" || $(vercmp "$version" 1.100.1) -lt 0 ]]; then
+    printf 'GPUI needs Rust 1.100.1 or newer, found %s\n' "$version" >&2
+    return 1
+  fi
+  cd "gm6bg0q-$_commit/desktop-gpui"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "gm6bg0q-$_commit/desktop-gpui"
+  export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-fuse-ld=bfd'
+  cargo build --release --frozen
+}
+
+check() {
+  cd "gm6bg0q-$_commit/desktop-gpui"
+  export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-fuse-ld=bfd'
+  cargo test --frozen
+  GM6BG0Q_MOCK=1 "${CARGO_TARGET_DIR:-target}/release/$pkgname" --check
+  desktop-file-validate ../packaging/io.github.gm6bg0q.Center.GPUI.desktop
+}
+
+package() {
+  cd "gm6bg0q-$_commit/desktop-gpui"
+  install -Dm755 "${CARGO_TARGET_DIR:-target}/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 -t "$pkgdir/usr/share/applications" ../packaging/io.github.gm6bg0q.Center.GPUI.desktop
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md ../NOTICE.md
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-LUCIDE
+}

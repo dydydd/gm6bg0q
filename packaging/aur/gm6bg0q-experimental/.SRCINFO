@@ -1,0 +1,25 @@
+pkgbase = gm6bg0q-experimental
+	pkgdesc = Experimental MECHREVO GM6BG0Q DKMS driver, CLI and hotkey helpers
+	pkgver = 0.3.1
+	pkgrel = 7
+	url = https://github.com/dydydd/gm6bg0q
+	arch = x86_64
+	license = GPL-2.0-only
+	makedepends = cargo
+	makedepends = python
+	depends = glibc
+	depends = gcc-libs
+	depends = dkms
+	depends = linux-headers
+	depends = rust
+	depends = kmod
+	depends = systemd
+	depends = e2fsprogs
+	optdepends = nvidia-utils: GPU power monitoring and nvidia-powerd integration
+	provides = gm6bg0q-cli=0.3.1-7
+	conflicts = gm6bg0q-experimental-linux
+	options = !debug
+	source = gm6bg0q-a09ec594a553722e1f1259bf6dc6917df80204b5.tar.gz::https://codeload.github.com/dydydd/gm6bg0q/tar.gz/a09ec594a553722e1f1259bf6dc6917df80204b5
+	sha256sums = 1ef29bdc3f74c4e7f06d7e26bae2dd2f6e8f1d2b30b086ed042c6dfe87164aab
+
+pkgname = gm6bg0q-experimental

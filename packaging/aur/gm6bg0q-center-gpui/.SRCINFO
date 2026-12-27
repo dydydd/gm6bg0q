@@ -1,0 +1,34 @@
+pkgbase = gm6bg0q-center-gpui
+	pkgdesc = GPUI control center for MECHREVO GM6BG0Q laptops
+	pkgver = 0.2.0
+	pkgrel = 5
+	url = https://github.com/dydydd/gm6bg0q
+	arch = x86_64
+	license = GPL-3.0-only
+	makedepends = cargo
+	makedepends = clang
+	makedepends = libxi
+	makedepends = libxrandr
+	makedepends = vulkan-headers
+	makedepends = python
+	makedepends = desktop-file-utils
+	depends = gm6bg0q-cli>=0.3.1-7
+	depends = glibc
+	depends = gcc-libs
+	depends = fontconfig
+	depends = freetype2
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = vulkan-icd-loader
+	depends = wayland
+	depends = polkit
+	optdepends = noto-fonts-cjk: Chinese labels
+	optdepends = xorg-xwayland: X11 fallback on Wayland
+	options = !strip
+	options = !debug
+	options = !lto
+	source = gm6bg0q-a09ec594a553722e1f1259bf6dc6917df80204b5.tar.gz::https://codeload.github.com/dydydd/gm6bg0q/tar.gz/a09ec594a553722e1f1259bf6dc6917df80204b5
+	sha256sums = 1ef29bdc3f74c4e7f06d7e26bae2dd2f6e8f1d2b30b086ed042c6dfe87164aab
+
+pkgname = gm6bg0q-center-gpui
