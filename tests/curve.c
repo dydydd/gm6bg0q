@@ -112,6 +112,53 @@ static void released(void)
 	assert(gm6_curve_locked(&state, 0x9696) == -ESTALE);
 }
 
+/* Replay the request and PWM samples from the successful GM6BG0Q smoke
+ * run. Emulate the EC between observations, not the Linux guard. */
+static void smoke_trace(void)
+{
+	lagging = true;
+	start();
+	int staged = writes;
+	unsigned long confirmation = state.confirm_deadline;
+	jiffies += 100;
+	regs[0x461] = 200;
+	regs[0x1804] = 152;
+	regs[0x469] = regs[0x1809] = 150;
+	gm6_manual_work(&state.manual_work);
+	assert(state.curve_pending == 0xff00 && state.confirm_deadline == confirmation);
+	assert(gm6_manual_active() && writes == staged);
+
+	jiffies += 1500;
+	regs[0x461] = regs[0x1804] = 150;
+	assert(!gm6_curve_locked(&state, 0x9696));
+	assert(!state.curve_pending && writes == staged);
+	jiffies += 1500;
+	assert(!gm6_curve_locked(&state, 0x9696));
+	assert(writes == staged);
+
+	lagging = false;
+	assert(!gm6_curve_locked(&state, 0xb496));
+	assert(gm6_read(23) == 0xb496 && writes == staged + 2);
+	assert(regs[0xf20] == 180 && regs[0xf50] == 150);
+	jiffies += 2000;
+	assert(!gm6_curve_locked(&state, 0xb4b4));
+	assert(gm6_read(23) == 0xb4b4 && writes == staged + 4);
+	assert(regs[0xf20] == 180 && regs[0xf50] == 180);
+	jiffies += 3044;
+	gm6_manual_work(&state.manual_work);
+	assert(state.curve_timeout_ms == 3044);
+	released();
+
+	/* One unit past the observed upper bound must fail immediately,
+	 * even during initial confirmation. */
+	lagging = true;
+	start();
+	regs[0x461] = 201;
+	gm6_manual_work(&state.manual_work);
+	released();
+	lagging = false;
+}
+
 static void request_confirmation(void)
 {
 	/* Replay the 2026-12-27 trace: both PWM windows 149, then CPU 144,
@@ -225,6 +272,7 @@ int main(void)
 	}
 	assert(fault_addr == 0x1804 && fault_expected == 150 && fault_actual == 0);
 	request_confirmation();
+	smoke_trace();
 	timed = true;
 	unsigned long before = jiffies;
 	start();
