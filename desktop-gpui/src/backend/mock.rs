@@ -134,6 +134,7 @@ impl Backend for MockBackend {
 
 fn apply_mock(snapshot: &mut Snapshot, action: Action) {
     match action {
+        Action::SetMux(discrete) => snapshot.mux_saved = Some(discrete),
         Action::CurveTrial(_) => {}
         Action::SetMode(mode) => {
             snapshot.status.ec_mode = mode;
@@ -180,6 +181,8 @@ pub fn mock_snapshot() -> Snapshot {
     Snapshot {
         curve_available: true,
         limits_available: true,
+        mux_saved: Some(true),
+        mux_references: true,
         status: StatusSnapshot {
             uefi_mode: Some(Mode::Office),
             ec_mode: Mode::Office,

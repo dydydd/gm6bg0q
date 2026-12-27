@@ -17,6 +17,9 @@ gm6bg0q curve-check CPU GPU seconds  (只读演练，1..3600 秒)
 gm6bg0q curve-run CPU GPU seconds  (限时写入，最低 50%，CPU 87°C 或 GPU 70°C 退出)
 gm6bg0q mux
 gm6bg0q mux compare A B A2
+gm6bg0q mux state
+gm6bg0q mux plan hybrid|discrete  (只读预检)
+gm6bg0q mux set hybrid|discrete --confirm  (写 UEFI，需本机对照和手动重启)
 gm6bg0q mode office|balance|gaming|turbo|cycle [--persist]
 gm6bg0q restore
 gm6bg0q listen [--persist]
@@ -55,6 +58,8 @@ pub enum Action {
     CurveRun(u32),
     Mux,
     MuxCompare,
+    MuxState,
+    MuxSwitch { discrete: bool, write: bool },
     Touchpad(Option<&'static str>),
     TouchpadPersist(&'static str),
     Mode(Option<u8>, bool),
@@ -141,6 +146,15 @@ pub fn parse(args: &[&str]) -> io::Result<Action> {
             }
         }
         ["mux"] => Mux,
+        ["mux", "state"] => MuxState,
+        ["mux", "plan", mode @ ("hybrid" | "discrete")] => MuxSwitch {
+            discrete: *mode == "discrete",
+            write: false,
+        },
+        ["mux", "set", mode @ ("hybrid" | "discrete"), "--confirm"] => MuxSwitch {
+            discrete: *mode == "discrete",
+            write: true,
+        },
         ["mux", "compare", a, b, c]
             if [a, b, c]
                 .iter()
@@ -301,6 +315,21 @@ mod tests {
         );
         assert_eq!(parse(&["lid-events"]).unwrap(), LidEvents);
         assert_eq!(parse(&["mux"]).unwrap(), Mux);
+        assert_eq!(parse(&["mux", "state"]).unwrap(), MuxState);
+        assert_eq!(
+            parse(&["mux", "plan", "hybrid"]).unwrap(),
+            MuxSwitch {
+                discrete: false,
+                write: false
+            }
+        );
+        assert_eq!(
+            parse(&["mux", "set", "discrete", "--confirm"]).unwrap(),
+            MuxSwitch {
+                discrete: true,
+                write: true
+            }
+        );
         assert_eq!(
             parse(&["mux", "compare", "before.efi", "test.efi", "after.efi"]).unwrap(),
             MuxCompare
@@ -339,6 +368,11 @@ mod tests {
             &["lid-events", "extra"],
             &["lid-events", "--persist"],
             &["mux", "extra"],
+            &["mux", "set", "hybrid"],
+            &["mux", "set", "discrete", "--persist"],
+            &["mux", "set", "hybrid", "--confirm", "--persist"],
+            &["mux", "plan", "hybrid", "--confirm"],
+            &["mux", "set", "1", "--confirm"],
             &["mux", "--persist"],
             &["mux", "compare", "1", "2"],
             &["mux", "compare", "1", "2", ""],

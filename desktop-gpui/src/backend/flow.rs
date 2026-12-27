@@ -94,6 +94,16 @@ impl WritePhase {
 fn verify_readback(action: Action, snapshot: &Snapshot) -> Result<ReadbackCheck, (String, String)> {
     let mismatch = |expected: String, actual: String| Err((expected, actual));
     match action {
+        Action::SetMux(discrete) => {
+            if snapshot.mux_saved == Some(discrete) {
+                Ok(ReadbackCheck::Matched)
+            } else {
+                mismatch(
+                    format!("BIOS 图形模式 {}", u8::from(discrete)),
+                    format!("保存值 {:?}", snapshot.mux_saved.map(u8::from)),
+                )
+            }
+        }
         Action::CurveTrial(_) => {
             if snapshot.status.manual_active || snapshot.status.boost {
                 mismatch(
@@ -334,6 +344,34 @@ impl<B: Backend> ControlCenter<B> {
         Ok(())
     }
 
+    pub fn mux_ready(&self, target: bool) -> Result<(), &'static str> {
+        let snap = self
+            .snapshot
+            .as_ref()
+            .filter(|_| self.snapshot_fresh)
+            .ok_or("等待刷新硬件状态")?;
+        let saved = snap
+            .mux_saved
+            .ok_or("未识别保存值，需支持 mux state 的命令行和匹配的 BIOS")?;
+        if target == saved {
+            return Err("已保存此模式");
+        }
+        if !snap.mux_references {
+            return Err("未安装本机 BIOS 三份对照样本，只能查看");
+        }
+        if snap.gpu.ac_online != Some(true) || snap.boost.ac_online != Some(true) {
+            return Err("请先接通交流电");
+        }
+        if snap.boost.powerd.active != "inactive" {
+            return Err("需要先停止 nvidia-powerd");
+        }
+        let st = &snap.status;
+        if st.manual_active || [st.pl1, st.pl2, st.pl4] != [0; 3] {
+            return Err("请先释放功耗覆盖与手动风扇控制");
+        }
+        Ok(())
+    }
+
     pub fn power_ready(&self, action: Action) -> Result<(), &'static str> {
         let snap = self
             .snapshot
@@ -401,6 +439,9 @@ impl<B: Backend> ControlCenter<B> {
             Action::SetLimits(_) | Action::ReleaseLimits | Action::DynamicBoost(_)
         ) {
             self.power_ready(action)?;
+        }
+        if let Action::SetMux(target) = action {
+            self.mux_ready(target)?;
         }
         self.phase = WritePhase::Confirming { action };
         Ok(())
@@ -762,6 +803,35 @@ mod tests {
     }
 
     #[test]
+    fn mux_requires_references_and_only_verifies_the_saved_mode() {
+        let (backend, mut center) = center();
+        let set = Action::SetMux(false);
+        assert!(set.destructive());
+        assert!(center.request(set).is_err());
+        center.request(Action::ReleaseLimits).unwrap();
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+        assert!(center.request(Action::SetMux(true)).is_err());
+        let mut snap = center.snapshot().unwrap().clone();
+        snap.mux_references = false;
+        center.apply_snapshot(Ok(snap.clone()));
+        assert!(center.request(set).is_err());
+        center.refresh().unwrap();
+        let panels = center.snapshot().unwrap().gpu.panels.clone();
+        center.request(set).unwrap();
+        center.cancel();
+        assert_eq!(backend.write_count(), 1);
+        center.request(set).unwrap();
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
+        assert_eq!(center.snapshot().unwrap().gpu.panels, panels);
+        assert!(verify_readback(set, &snap).is_err());
+        snap.mux_saved = None;
+        assert!(verify_readback(set, &snap).is_err());
+    }
+
+    #[test]
     fn power_controls_verify_readback_and_exclude_each_other() {
         let (backend, mut center) = center();
         let limits = Action::SetLimits(Default::default());
@@ -856,6 +926,7 @@ mod tests {
             );
             let snapshot = center.snapshot().unwrap();
             match action {
+                Action::SetMux(value) => assert_eq!(snapshot.mux_saved, Some(value)),
                 Action::CurveTrial(_) => assert!(!snapshot.status.manual_active),
                 Action::SetMode(mode) => assert_eq!(snapshot.status.ec_mode, mode),
                 Action::SetBoost(enabled) => assert_eq!(snapshot.status.boost, enabled),

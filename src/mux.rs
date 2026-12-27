@@ -1,7 +1,7 @@
 use gm6bg0q::firmware;
 use std::{fs, io, path::Path};
 
-const FILE_OFF: usize = 0x66;
+pub(crate) const FILE_OFF: usize = 0x66;
 const LEN: usize = firmware::SIZE;
 const DRM: &str = "/sys/class/drm";
 const AMD_VENDOR: u16 = 0x1002;

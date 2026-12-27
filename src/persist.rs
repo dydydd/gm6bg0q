@@ -59,7 +59,23 @@ pub fn save(var: &mut impl Variable, original: &[u8], target: u8) -> io::Result<
         return Err(io::Error::other("UEFI 已发生变化"));
     }
     let Some(next) = next else { return Ok(()) };
+    replace_verified(var, original, &next, false)
+}
+
+pub(crate) fn replace_verified(
+    var: &mut impl Variable,
+    original: &[u8],
+    next: &[u8; SIZE],
+    require_protected: bool,
+) -> io::Result<()> {
     let protected = var.immutable()?;
+    if require_protected && !protected {
+        return Err(io::Error::other("UEFI 保护已改变"));
+    }
+    if var.read()? != original {
+        return Err(io::Error::other("UEFI 已发生变化"));
+    }
+
     let result = (|| {
         if protected {
             var.protect(false)?;
@@ -67,8 +83,8 @@ pub fn save(var: &mut impl Variable, original: &[u8], target: u8) -> io::Result<
         if var.read()? != original {
             return Err(io::Error::other("UEFI 写入前检测到并发修改"));
         }
-        var.replace(&next)?;
-        if var.read()? != next {
+        var.replace(next)?;
+        if var.read()? != *next {
             return Err(io::Error::other("UEFI 写入回读不一致"));
         }
         Ok(())

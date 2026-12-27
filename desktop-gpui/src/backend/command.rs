@@ -211,6 +211,7 @@ pub enum Action {
     SetLimits(CpuLimits),
     ReleaseLimits,
     DynamicBoost(bool),
+    SetMux(bool),
     ResetTdp,
 }
 
@@ -220,6 +221,12 @@ impl Action {
     pub fn arguments(self) -> Vec<String> {
         let pair = |first: &str, second: &str| vec![first.to_owned(), second.to_owned()];
         match self {
+            Self::SetMux(discrete) => vec![
+                "mux".into(),
+                "set".into(),
+                if discrete { "discrete" } else { "hybrid" }.into(),
+                "--confirm".into(),
+            ],
             Self::CurveTrial(pair) => pair.arguments(),
             Self::SetMode(mode) => pair("mode", mode.cli()),
             Self::SetBoost(enabled) => pair("fan", if enabled { "boost" } else { "auto" }),
@@ -249,11 +256,13 @@ impl Action {
     }
 
     pub const fn destructive(self) -> bool {
-        matches!(self, Self::ResetTdp)
+        matches!(self, Self::ResetTdp | Self::SetMux(_))
     }
 
     pub fn summary(self) -> String {
         match self {
+            Self::SetMux(true) => "保存 NVIDIA 独显直连，需手动重启".into(),
+            Self::SetMux(false) => "保存 MSHybrid 混合模式，需手动重启".into(),
             Self::CurveTrial(_) => "双风扇曲线试运行 9 秒".to_owned(),
             Self::SetMode(mode) => format!("切换性能档位为「{}」", mode.label()),
             Self::SetBoost(true) => "临时开启风扇 Boost".to_owned(),
@@ -279,7 +288,9 @@ impl Action {
     }
 
     pub fn confirmation_body(self) -> &'static str {
-        if matches!(self, Self::SetLimits(_)) {
+        if matches!(self, Self::SetMux(_)) {
+            "将备份并写入 UEFI 图形模式。Linux 写入尚未实机验收，有黑屏风险。保持供电，确认能进入 BIOS 恢复。不会自动重启。"
+        } else if matches!(self, Self::SetLimits(_)) {
             "仅在接通电源且 Dynamic Boost 服务停止时应用。覆盖会保留到主动释放或驱动清理，关闭控制台不会释放。PL2、PL4 的短时限制效果未确认。"
         } else if matches!(self, Self::ReleaseLimits) {
             "仅释放当前模块设置且仍匹配的功耗值，完成后核对三项读数是否归零。"
@@ -296,6 +307,7 @@ impl Action {
 
     pub const fn command_name(self) -> &'static str {
         match self {
+            Self::SetMux(_) => "mux",
             Self::CurveTrial(_) => "curve-run",
             Self::SetMode(_) => "mode",
             Self::SetBoost(_) => "fan",

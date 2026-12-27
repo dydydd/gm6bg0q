@@ -2229,6 +2229,51 @@ impl CenterApp {
             .unwrap_or(false);
         let powerd = snapshot.map(|snapshot| &snapshot.boost.powerd);
 
+        let saved = snapshot.and_then(|s| s.mux_saved);
+        let target = saved != Some(true);
+        let ready = self.flow.mux_ready(target);
+        let mux = card()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(section_heading(
+                        "独显直连 · 实验功能",
+                        "保存的是下次启动模式。内屏连接与启用状态见下方。",
+                    ))
+                    .child(
+                        Button::new("mux-switch")
+                            .small()
+                            .danger()
+                            .label(match saved {
+                                Some(true) => "切换到混合模式",
+                                Some(false) => "切换到独显直连",
+                                None => "不可切换",
+                            })
+                            .disabled(locked || ready.is_err())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stage(Action::SetMux(target), cx)
+                            })),
+                    ),
+            )
+            .child(kv_row(
+                "BIOS 保存值",
+                match saved {
+                    Some(true) => "NVIDIA 独显直连",
+                    Some(false) => "MSHybrid 混合模式",
+                    None => "未知",
+                },
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(rgb(AMBER))
+                    .child(ready.err().unwrap_or(
+                    "写入前复核本机 BIOS 对照并备份。请确保能进入 BIOS 恢复，保存后需手动重启。",
+                )),
+            );
         let charge_cards =
             h_flex()
                 .flex_wrap()
@@ -2322,6 +2367,7 @@ impl CenterApp {
 
         v_flex()
             .gap_5()
+            .child(mux)
             .child(
                 h_flex()
                     .flex_wrap()
@@ -2886,6 +2932,8 @@ impl CenterApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(MINT))
                                             .child(match action {
+                                                Action::SetMux(_) if self.backend.is_mock() => "已模拟保存图形模式",
+                                                Action::SetMux(_) => "已核对 BIOS 保存值，重启后再检查内屏",
                                                 Action::CurveTrial(_) if self.backend.is_mock() => "模拟试运行已结束",
                                                 Action::CurveTrial(_) => "试运行已结束，已恢复自动调速",
                                                 _ => "已应用",

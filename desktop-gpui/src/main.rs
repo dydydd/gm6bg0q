@@ -110,6 +110,15 @@ fn run_check() -> Result<(), String> {
         println!("gpu_power: unavailable");
     }
     println!(
+        "mux_saved: {} (references: {})",
+        match snapshot.mux_saved {
+            Some(true) => "discrete",
+            Some(false) => "hybrid",
+            None => "unknown",
+        },
+        snapshot.mux_references
+    );
+    println!(
         "cpu_limits: {}",
         if snapshot.limits_available {
             "available"

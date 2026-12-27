@@ -231,6 +231,14 @@ fn has_attributes(root: &std::path::Path, keys: &[&str]) -> bool {
     devices.next().is_none() && keys.iter().all(|key| dev.join(key).is_file())
 }
 
+fn mux_state(value: &str) -> Option<bool> {
+    match value.trim() {
+        "mux_saved 0" => Some(false),
+        "mux_saved 1" => Some(true),
+        _ => None,
+    }
+}
+
 fn curve_available(root: &std::path::Path) -> bool {
     has_attributes(
         root,
@@ -270,6 +278,14 @@ impl Backend for CliBackend {
                 "无法解析 gm6bg0q 输出：{error}\n请确认 CLI 为支持 status/sensors/gpu/boost/curve 的新版本。"
             )
         })?;
+        // Older CLIs have no machine-readable MUX report. Keep other features available.
+        snapshot.mux_saved = self
+            .run(&["mux", "state"])
+            .ok()
+            .as_deref()
+            .and_then(mux_state);
+        snapshot.mux_references = std::fs::symlink_metadata("/var/lib/gm6bg0q-mux")
+            .is_ok_and(|metadata| metadata.is_dir());
         snapshot.limits_available =
             has_attributes(std::path::Path::new("/sys/bus/wmi/devices"), &["tdp"]);
         snapshot.curve_available = curve_available(std::path::Path::new("/sys/bus/wmi/devices"));
@@ -355,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    fn firmware_state_rejects_partial_unknown_and_duplicate_reports() {
+        assert_eq!(mux_state("mux_saved 1\n"), Some(true));
+        assert_eq!(mux_state("mux_saved 0"), Some(false));
+        for text in [
+            "mux_saved 2",
+            "mux_saved 01",
+            "mux_saved 1\nmux_saved 0",
+            "1",
+            "",
+        ] {
+            assert_eq!(mux_state(text), None);
+        }
+    }
+
+    #[test]
     fn writes_always_use_the_fixed_trusted_pair() {
         assert_pkexec_write(Action::SetMode(Mode::Turbo), &["mode", "turbo"]);
         assert_pkexec_write(Action::SetBoost(true), &["fan", "boost"]);
@@ -385,6 +416,14 @@ mod tests {
         assert_pkexec_write(Action::ReleaseLimits, &["tdp", "release"]);
         assert_pkexec_write(Action::DynamicBoost(true), &["boost", "start"]);
         assert_pkexec_write(Action::DynamicBoost(false), &["boost", "stop"]);
+        assert_pkexec_write(
+            Action::SetMux(false),
+            &["mux", "set", "hybrid", "--confirm"],
+        );
+        assert_pkexec_write(
+            Action::SetMux(true),
+            &["mux", "set", "discrete", "--confirm"],
+        );
         assert_pkexec_write(Action::ResetTdp, &["reset-tdp"]);
     }
 

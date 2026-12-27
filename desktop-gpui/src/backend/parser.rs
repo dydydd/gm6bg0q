@@ -100,6 +100,8 @@ pub struct CurveSnapshot {
 pub struct Snapshot {
     pub curve_available: bool,
     pub limits_available: bool,
+    pub mux_saved: Option<bool>,
+    pub mux_references: bool,
     pub status: StatusSnapshot,
     pub sensors: SensorsSnapshot,
     pub gpu: GpuSnapshot,
@@ -771,6 +773,8 @@ pub fn parse_snapshot(
     Ok(Snapshot {
         curve_available: false,
         limits_available: false,
+        mux_saved: None,
+        mux_references: false,
         status: parse_status(status).map_err(|error| format!("status: {error}"))?,
         sensors: parse_sensors(sensors).map_err(|error| format!("sensors: {error}"))?,
         gpu: parse_gpu(gpu).map_err(|error| format!("gpu: {error}"))?,

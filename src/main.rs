@@ -10,6 +10,7 @@ mod keycheck;
 mod lid;
 mod lid_events;
 mod mux;
+mod mux_switch;
 mod pad;
 mod padstate;
 mod persist;
@@ -300,6 +301,7 @@ fn main() -> io::Result<()> {
             return curve::preview(positional(1)?, positional(2)?, seconds);
         }
         Action::Mux => return mux::report(),
+        Action::MuxState => return mux_switch::state(),
         _ => {}
     }
     if action == Action::Gpu {
@@ -376,6 +378,16 @@ fn main() -> io::Result<()> {
     }
     if action == Action::Sensors {
         return sensors(&dev);
+    }
+    if let Action::MuxSwitch { discrete, write } = action {
+        let _guard = lock("gm6bg0q.lock")?;
+        boost::guard_cpu_limits()?;
+        for key in ["pl1", "pl2", "pl4", "manual_active"] {
+            if number(&dev, key)? != 0 {
+                return Err(io::Error::other("请先释放功耗覆盖和手动风扇控制"));
+            }
+        }
+        return mux_switch::run(discrete, write);
     }
     if action == Action::BoostService(true) {
         let _guard = lock("gm6bg0q.lock")?;

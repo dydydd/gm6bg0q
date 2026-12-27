@@ -81,7 +81,7 @@ fn unit_show() -> UnitShow {
 
 pub fn guard_cpu_limits() -> io::Result<()> {
     if ac_state() != Some(true) {
-        return Err(io::Error::other("仅交流电在线可设置 CPU 功耗"));
+        return Err(io::Error::other("需要接通交流电"));
     }
     let unit = unit_show();
     if unit.active.as_deref() != Some("inactive") {
