@@ -28,6 +28,8 @@ struct gm6_state {
 };
 
 #define dev_err(dev, ...) ((void)(dev))
+#define dev_info(dev, ...) ((void)(dev))
+static const bool enable_curve = false;
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); \
 } } while (0)

@@ -13,6 +13,8 @@ struct gm6_state {
 	struct pid *curve_owner;
 	unsigned long manual_deadline;
 	unsigned int curve_timeout_ms;
+	u16 curve_request, curve_pending;
+	unsigned long confirm_deadline;
 };
 static struct pid owner, other, *current = &owner;
 static struct gm6_state state;
@@ -20,7 +22,7 @@ static unsigned long jiffies, delay_requested;
 static bool gm6_suspended, fail_disable;
 static uint8_t regs[65536];
 static int writes, sensor_error;
-static bool timed;
+static bool timed, lagging;
 static int fault_addr, fault_expected, fault_actual;
 
 void gm6_fan_fault(u16 addr, int expected, int actual)
@@ -69,6 +71,12 @@ int gm6_wmi(const uint8_t *packet, uint8_t *reply)
 		if (addr == 0x7c6 && !packet[2] && fail_disable)
 			return -EIO;
 		regs[addr] = packet[2];
+		if (addr == 0x1804 || addr == 0x1809) {
+			if (lagging)
+				regs[addr] = 149;
+			else
+				regs[addr == 0x1804 ? 0x461 : 0x469] = packet[2];
+		}
 		writes++;
 	}
 	reply[0] = regs[addr];
@@ -84,7 +92,8 @@ static void start(void)
 	regs[0x43e] = 70;
 	regs[0x44f] = 35;
 	regs[0x464] = regs[0x46c] = 12;
-	regs[0x1804] = regs[0x1809] = 100;
+	regs[0x1804] = regs[0x461] = 100;
+	regs[0x1809] = regs[0x469] = 80;
 	assert(!gm6_curve_locked(&state, 0x19696));
 	assert(state.manual_deadline == jiffies + 3 * HZ);
 	assert(gm6_manual_active() && owner.refs == 1);
@@ -95,11 +104,75 @@ static void start(void)
 static void released(void)
 {
 	assert(!gm6_manual_active() && !owner.refs && !other.refs);
+	assert(!state.curve_request && !state.curve_pending);
 	assert(!regs[0x7c5] && !regs[0x7c6]);
 	assert(gm6_read(22) == 0);
 	for (int i = 0xf00; i < 0xf60; i++)
 		assert(!regs[i]);
 	assert(gm6_curve_locked(&state, 0x9696) == -ESTALE);
+}
+
+static void request_confirmation(void)
+{
+	/* Replay the 2026-12-27 trace: both PWM windows 149, then CPU 144,
+	 * while ECRR still shows 100/80. Neither is a confirmed 150/150. */
+	lagging = true;
+	start();
+	int staged = writes;
+	assert(regs[0x1804] == 149 && regs[0x1809] == 149);
+	assert(gm6_read(23) == 0x6450 && state.curve_pending == 0xffff);
+	regs[0x1804] = 144;
+	jiffies += HZ;
+	assert(!gm6_curve_locked(&state, 0x9696));
+	assert(writes == staged && state.curve_pending == 0xffff);
+	regs[0x461] = 150;
+	gm6_manual_work(&state.manual_work);
+	assert(state.curve_pending == 0xff);
+	regs[0x469] = 150;
+	jiffies += HZ;
+	assert(!gm6_curve_locked(&state, 0x9696));
+	assert(!state.curve_pending && writes == staged);
+	assert(!gm6_curve_locked(&state, 0xb496));
+	assert(state.curve_pending == 0xff00 && writes == staged + 2);
+	regs[0x469] = 149;
+	gm6_manual_work(&state.manual_work);
+	released();
+
+	start();
+	assert(gm6_curve_locked(&state, 0xb496) == -EAGAIN);
+	released();
+	start();
+	assert(gm6_curve_locked(&state, 0) == -ENODATA);
+	released();
+
+	jiffies = (unsigned long)-2500;
+	start();
+	staged = writes;
+	for (int i = 1; i < 10; ++i) {
+		jiffies += HZ;
+		assert(!gm6_curve_locked(&state, 0x9696));
+		assert(writes == staged);
+	}
+	jiffies += HZ;
+	gm6_manual_work(&state.manual_work);
+	assert(!state.curve_timeout_ms);
+	released();
+
+	start();
+	regs[0x469] = 0;
+	gm6_manual_work(&state.manual_work);
+	released();
+
+	lagging = false;
+	start();
+	assert(!state.curve_pending);
+	regs[0x461] = 100;
+	assert(gm6_curve_locked(&state, 0x9696) == -EIO);
+	released();
+	regs[0x461] = 180;
+	staged = writes;
+	assert(gm6_curve_locked(&state, 0x19696) == -EBUSY && writes == staged);
+	released();
 }
 
 int main(void)
@@ -151,6 +224,7 @@ int main(void)
 		released();
 	}
 	assert(fault_addr == 0x1804 && fault_expected == 150 && fault_actual == 0);
+	request_confirmation();
 	timed = true;
 	unsigned long before = jiffies;
 	start();

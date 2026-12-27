@@ -67,8 +67,13 @@ def sensors(dev):
     return rpm
 
 
-def targets(dev):
+def pwm(dev):
     return tuple(int(read(dev / f"{name}_fan_raw")) for name in ("cpu", "gpu"))
+
+
+def requests(dev):
+    pair = int(read(dev / "fan_request_raw"))
+    return pair >> 8, pair & 255
 
 
 def wait_idle(dev):
@@ -87,6 +92,31 @@ def verify_expiry(dev):
     return elapsed
 
 
+def confirm_pair(dev, send, cpu, gpu, start):
+    pair = cpu << 8 | gpu
+    consecutive = 0
+    started = time.monotonic()
+    activated = None
+    while True:
+        try:
+            send(pair | (0x10000 if activated is None and start else 0))
+        except OSError as error:
+            raise RuntimeError(f"请求 {cpu}/{gpu} 失败，耗时 {time.monotonic()-started:.2f}s，{error}") from error
+        if activated is None:
+            activated = time.monotonic()
+        require(read(dev / "manual_active") == "1", "手动模式已退出")
+        require(int(read(dev / "fan_control_raw")) == 0x8004, "EC 手动控制字节与预期不符")
+        actual = requests(dev)
+        rpm = sensors(dev)
+        elapsed = time.monotonic() - activated
+        print(f"+{elapsed:.1f}s 目标 {cpu}/{gpu}  EC 请求 {actual}  PWM {pwm(dev)}  RPM {rpm}", flush=True)
+        consecutive = consecutive + 1 if actual == (cpu, gpu) else 0
+        if consecutive >= 2:
+            return
+        require(elapsed < 12, "两路请求没有连续两次匹配")
+        time.sleep(0.6)
+
+
 def watchdog(dev):
     node = dev / "curve_target"
 
@@ -95,22 +125,12 @@ def watchdog(dev):
         with node.open("wb", buffering=0) as out:
             require(out.write(data) == len(data), "sysfs 短写")
 
-    require(max(targets(dev)) <= 150, "初始请求超过 150，跳过分路升速")
+    require(max(pwm(dev)) <= 150, "初始请求超过 150，跳过分路升速")
     try:
         for index, (cpu, gpu) in enumerate(((150, 150), (180, 150), (180, 180))):
             if not index:
                 print("正在暂存和核对风扇表，首次请求可能需要约 30 秒", flush=True)
-            before = time.monotonic()
-            try:
-                send(((index == 0) << 16) | (cpu << 8) | gpu)
-            except OSError as error:
-                raise RuntimeError(f"请求 {cpu}/{gpu} 失败，耗时 {time.monotonic()-before:.2f}s，{error}") from error
-            require(read(dev / "manual_active") == "1" and targets(dev) == (cpu, gpu),
-                    "手动状态或请求回读异常")
-            require(int(read(dev / "fan_control_raw")) == 0x8004, "EC 手动控制字节与预期不符")
-            print("分路请求已回读", cpu, gpu, "RPM", sensors(dev), flush=True)
-            if index < 2:
-                time.sleep(1)
+            confirm_pair(dev, send, cpu, gpu, index == 0)
         # No more heartbeats. Early thermal/sensor exits must not pass as a timeout.
         started = time.monotonic()
         print("停止续期，等待内核退出和清表，清表可能需要约 25 秒", flush=True)
@@ -128,22 +148,23 @@ def watchdog(dev):
             try:
                 send(0)
             except OSError as error:
-                if error.errno != errno.ESTALE:
+                if error.errno not in (errno.ESTALE, errno.ENODATA):
                     raise
             wait_idle(dev)
 
 
 def exercise(dev, mode):
     require(idle(dev) == mode, "加载后模式变化")
+    print("接管前 EC 请求", requests(dev), "PWM", pwm(dev), "RPM", sensors(dev), flush=True)
     with open("/run/gm6bg0q.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         watchdog(dev)
     require(idle(dev) == mode, "超时后模式变化")
     for _ in range(12):
-        if max(targets(dev)) <= 150:
+        if max(pwm(dev)) <= 150:
             break
         time.sleep(1)
-    require(max(targets(dev)) <= 150, "自动调速请求仍高，跳过第二轮")
+    require(max(pwm(dev)) <= 150, "自动调速请求仍高，跳过第二轮")
     baseline = [sensors(dev) for _ in range(3)]
     print("固件自动调速 RPM", baseline, flush=True)
     print("第二轮含暂存、9 秒实控和清表，请等待约一分钟", flush=True)
@@ -197,7 +218,8 @@ def live(mode):
     svc = command("systemctl", "show", "-p", "ActiveState", "--value", SERVICE)
     require(svc in ("active", "inactive"), "热键服务状态异常")
     active = svc == "active"
-    print("原模块", version, previous, "热键服务", svc, flush=True)
+    ap = read(device() / "ap_status")
+    print("原模块", version, previous, "热键服务", svc, "AP", ap, flush=True)
 
     def interrupt(*_):
         raise KeyboardInterrupt
@@ -210,8 +232,12 @@ def live(mode):
             call("systemctl", "stop", SERVICE)
         require(idle(device()) == mode, "切换前状态变化")
         call("rmmod", "gm6bg0q")
-        call("insmod", KO, "enable_writes=1", "enable_curve=1")
+        call("insmod", KO, "enable_writes=1", "enable_curve=1",
+             f"enable_hotkeys={previous['enable_hotkeys']}")
         require(read(MODULE / "srcversion") == candidate, "加载的候选模块版本不符")
+        candidate_ap = read(device() / "ap_status")
+        print("候选模块", candidate, "AP", candidate_ap, flush=True)
+        require(ap == candidate_ap, "候选模块 AP 与测试前不一致")
         exercise(device(), mode)
     finally:
         for sig in signals:
@@ -239,7 +265,7 @@ def main():
             print("本次内核风扇诊断", flush=True)
             try:
                 subprocess.run(["journalctl", "-k", "-b", "--no-pager", "--since", f"@{since}",
-                                "--grep", "gm6bg0q: (fan |ECRR )|curve (start|refresh|guard|cleanup|heartbeat)|failed to release manual fan",
+                                "--grep", "gm6bg0q: (fan |ECRR )|curve (start|refresh|guard|cleanup|heartbeat|request|AP)|failed to release manual fan",
                                 "-n", "24", "-o", "short-precise"], check=False, timeout=5)
             except (OSError, subprocess.TimeoutExpired) as log_error:
                 print("无法读取日志", log_error)

@@ -28,7 +28,7 @@ class SmokeTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             smoke, MODULE=self.module, parameters=lambda: self.flags, devices=lambda: [self.root],
             device=lambda: self.root, idle=lambda _: "16", call=self.call, command=self.command,
-            wait_idle=self.wait, sensors=lambda _: (3200, 3100)))
+            wait_idle=self.wait, sensors=lambda _: (3200, 3100), requests=lambda _: (100,80)))
         self.enterContext(patch.object(smoke.os, "geteuid", return_value=0))
         self.enterContext(patch.object(smoke.signal, "signal"))
         (self.root / "ap_status").write_text("1")
@@ -81,11 +81,26 @@ class SmokeTest(unittest.TestCase):
         node = self.root / "curve_target"
         node.touch()
         (self.root / "manual_active").write_text("0")
-        with patch.object(smoke, "targets", return_value=(100, 100)), \
+        with patch.object(smoke, "pwm", return_value=(100, 100)), \
              patch.object(Path, "open", side_effect=OSError(5, "I/O")), \
              patch.object(smoke, "read", return_value="0"), \
              self.assertRaisesRegex(RuntimeError, "150/150.*Errno 5"):
             smoke.watchdog(self.root)
+
+    def test_pending_pair_needs_two_exact_request_samples(self):
+        (self.root / "manual_active").write_text("1")
+        (self.root / "fan_control_raw").write_text(str(0x8004))
+        sent = []
+        with patch.object(smoke, "pwm", return_value=(144,149)), \
+             patch.object(smoke, "requests", side_effect=[(100,80),(150,150),(150,80),(150,150),(150,150)]), \
+             patch.object(smoke.time, "sleep"):
+            smoke.confirm_pair(self.root, sent.append, 150, 150, True)
+        self.assertEqual(sent, [0x19696] + [0x9696]*4)
+
+    def test_preserve_hotkey_gate_during_candidate_load(self):
+        with patch.object(smoke, "exercise"):
+            smoke.live("16")
+        self.assertIn(("insmod", smoke.KO, "enable_writes=1", "enable_curve=1", "enable_hotkeys=Y"), self.ops)
 
     def test_restore_after_load_failure(self):
         self.fail_load = True
@@ -109,7 +124,7 @@ class SmokeTest(unittest.TestCase):
 
     def test_require_both_rpms_to_rise(self):
         with patch.object(smoke, "open", return_value=self.lock.open("a"), create=True), \
-             patch.object(smoke, "watchdog"), patch.object(smoke, "targets", return_value=(100,100)), \
+             patch.object(smoke, "watchdog"), patch.object(smoke, "pwm", return_value=(100,100)), \
              patch.object(smoke, "command") as run:
             run.return_value = "实控目标 0 CPU 76°C 4400 RPM -> raw 180  GPU 34°C 3100 RPM -> raw 180\n" * 9
             with self.assertRaisesRegex(RuntimeError, "风扇 2"):
@@ -117,7 +132,7 @@ class SmokeTest(unittest.TestCase):
 
     def test_success(self):
         with patch.object(smoke, "open", return_value=self.lock.open("a"), create=True), \
-             patch.object(smoke, "watchdog"), patch.object(smoke, "targets", return_value=(100,100)), \
+             patch.object(smoke, "watchdog"), patch.object(smoke, "pwm", return_value=(100,100)), \
              patch.object(smoke, "command", return_value="实控目标 0 CPU 76°C 4400 RPM -> raw 180  GPU 34°C 4300 RPM -> raw 180\n" * 9):
             smoke.exercise(self.root, "16")
 

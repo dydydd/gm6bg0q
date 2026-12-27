@@ -52,6 +52,9 @@ struct gm6_state {
 	unsigned long manual_deadline;
 	struct pid *curve_owner;
 	unsigned int curve_timeout_ms;
+	u16 curve_request;
+	u16 curve_pending;
+	unsigned long confirm_deadline;
 	u32 values[6];
 	u32 valid;
 };
@@ -255,6 +258,8 @@ static int gm6_ap_start_locked(struct gm6_state *state)
 			ecrr, wmi);
 		return -EIO;
 	}
+	if (enable_curve)
+		dev_info(state->dev, "curve AP before hotkey setup: 0x%02x\n", ecrr);
 	if (ecrr == 1 || ecrr == 0x81 || ecrr == 0x05)
 		return 0;
 	if (ecrr != 0 && ecrr != 0x80 && ecrr != 0x04) {
@@ -350,6 +355,8 @@ static void gm6_forget_curve(struct gm6_state *state)
 		state->curve_owner = NULL;
 		state->manual_deadline = jiffies;
 	}
+	state->curve_pending = 0;
+	state->curve_request = 0;
 }
 
 static int gm6_stop_curve(struct gm6_state *state)
@@ -364,6 +371,39 @@ static int gm6_stop_curve(struct gm6_state *state)
 		dev_err_ratelimited(state->dev, "curve cleanup incomplete (%d), retrying\n", result);
 		return result ? result : -EIO;
 	}
+	return 0;
+}
+
+/* ECRR request bytes on this machine were checked after 9-10 seconds.
+ * Keep both tachometers and temperatures guarded while awaiting an exact
+ * match. Neither polling nor repeated writes of the same pair buy more time.
+ * A previously confirmed channel must stay confirmed, even during a change
+ * to the other fan. */
+static int gm6_check_request(struct gm6_state *state, u16 target)
+{
+	u16 changed = target ^ state->curve_request;
+	int actual = gm6_read(23);
+	u16 diff, pending;
+
+	if (actual < 0)
+		return actual;
+	if (changed) {
+		state->curve_request = target;
+		state->curve_pending = (changed & 0xff00 ? 0xff00 : 0) |
+				       (changed & 0xff ? 0xff : 0);
+		state->confirm_deadline = jiffies + 10 * HZ;
+	}
+	diff = actual ^ target;
+	pending = (diff & 0xff00 ? 0xff00 : 0) | (diff & 0xff ? 0xff : 0);
+	if ((actual >> 8) < 50 || (actual >> 8) > 200 ||
+	    (actual & 0xff) < 50 || (actual & 0xff) > 200 ||
+	    (pending & ~state->curve_pending) ||
+	    (pending && time_after_eq(jiffies, state->confirm_deadline))) {
+		dev_err_ratelimited(state->dev, "curve request mismatch: expected=%u/%u ECRR=%u/%u\n",
+				    target >> 8, target & 0xff, actual >> 8, actual & 0xff);
+		return -EIO;
+	}
+	state->curve_pending = pending;
 	return 0;
 }
 
@@ -386,15 +426,30 @@ static int gm6_curve_locked(struct gm6_state *state, u32 value)
 	} else {
 		if (!state->curve_owner || state->curve_owner != task_tgid(current))
 			return -ESTALE;
-		if (!target)
-			return gm6_stop_curve(state);
+		if (!target) {
+			int check = gm6_check_request(state, state->curve_request);
+
+			if (!check && state->curve_pending)
+				check = -ENODATA;
+			result = gm6_stop_curve(state);
+			return result ? result : check;
+		}
 		if (time_after_eq(jiffies, state->manual_deadline)) {
 			result = gm6_stop_curve(state);
 			return result ? result : -ETIMEDOUT;
 		}
 	}
 	entered = jiffies;
-	result = gm6_curve(start, target);
+	result = 0;
+	if (!start && target != state->curve_request) {
+		result = gm6_check_request(state, state->curve_request);
+		if (!result && state->curve_pending)
+			result = -EAGAIN;
+	}
+	if (!result)
+		result = gm6_curve(start, target);
+	if (!result)
+		result = gm6_check_request(state, target);
 	now = jiffies;
 	/* Staging and verifying the disabled table can take tens of seconds.
 	 * A renewal, in contrast, must finish within the existing lease. */
@@ -576,6 +631,7 @@ static SENSOR_DEVICE_ATTR_WO(manual_fan, manual_fan, 19);
 static SENSOR_DEVICE_ATTR_RO(manual_active, manual_fan_active, 20);
 static SENSOR_DEVICE_ATTR_WO(tdp, tdp, 21);
 static SENSOR_DEVICE_ATTR_RO(fan_control_raw, value, 22);
+static SENSOR_DEVICE_ATTR_RO(fan_request_raw, value, 23);
 
 static void gm6_touchpad(struct work_struct *work)
 {
@@ -640,7 +696,7 @@ static struct attribute *gm6_attrs[] = {
 	&sensor_dev_attr_manual_active.dev_attr.attr,
 	&sensor_dev_attr_tdp.dev_attr.attr, &dev_attr_fan_table.attr,
 	&sensor_dev_attr_fan_control_raw.dev_attr.attr, &dev_attr_curve_target.attr,
-	&dev_attr_curve_timeout_ms.attr, NULL
+	&dev_attr_curve_timeout_ms.attr, &sensor_dev_attr_fan_request_raw.dev_attr.attr, NULL
 };
 
 static umode_t gm6_visible(struct kobject *obj, struct attribute *attr, int index)
@@ -785,7 +841,12 @@ static void gm6_manual_work(struct work_struct *work)
 	}
 	now = jiffies;
 	if (state->curve_owner) {
-		result = time_before(now, state->manual_deadline) ? gm6_curve(0, 0) : 0;
+		result = 0;
+		if (time_before(now, state->manual_deadline)) {
+			result = gm6_curve(0, 0);
+			if (!result)
+				result = gm6_check_request(state, state->curve_request);
+		}
 		now = jiffies;
 		if (result || time_after_eq(now, state->manual_deadline)) {
 			if (result) {

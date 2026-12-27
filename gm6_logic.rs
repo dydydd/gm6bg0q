@@ -216,7 +216,17 @@ extern "C" fn gm6_curve(start: i32, target: u16) -> i32 {
                     },
                     start != 0,
                     (target != 0).then_some(target),
-                    curve_sample,
+                    || {
+                        if start != 0 {
+                            let [cpu, gpu] = target.to_be_bytes();
+                            if !(50..=cpu).contains(&ecrr(0x461)?)
+                                || !(50..=gpu).contains(&ecrr(0x469)?)
+                            {
+                                return Err(-16);
+                            }
+                        }
+                        curve_sample()
+                    },
                 )
                 .map_or_else(|error| error, |()| 0)
         })

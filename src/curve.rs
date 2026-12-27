@@ -200,7 +200,7 @@ fn session(
     })();
     if let Err(e) = send(0) {
         return Err(io::Error::other(format!(
-            "曲线释放未确认 ({e})，请检查 manual_active 和内核日志。运行结果 {result:?}"
+            "结束时目标确认或释放失败 ({e})，运行结果 {result:?}"
         )));
     }
     result
@@ -220,16 +220,27 @@ pub fn guarded(dev: &Path, cpu: &str, gpu: &str, seconds: u32, live: bool) -> io
             return Err(io::Error::other(format!("{attr} 非零，无法接管")));
         }
     }
+    let request = dev.join("fan_request_raw").try_exists()?;
+    if live && !request {
+        return Err(io::Error::other(
+            "实控需要可读取 fan_request_raw 的新版内核模块",
+        ));
+    }
+    let initial = if request {
+        super::number(dev, "fan_request_raw")?
+    } else {
+        0
+    };
     let floor = (
-        super::number(dev, "cpu_fan_raw")?,
-        super::number(dev, "gpu_fan_raw")?,
+        super::number(dev, "cpu_fan_raw")?.max(initial >> 8),
+        super::number(dev, "gpu_fan_raw")?.max(initial & 255),
     );
     if floor.0 > 200 || floor.1 > 200 {
         return Err(io::Error::other("初始风扇请求越界"));
     }
     let (mut cs, mut gs) = (FanState::new(), FanState::new());
     let label = if live { "实控目标" } else { "只读演练" };
-    session(
+    let result = session(
         |step| {
             let t1 = super::number(&hw, "temp1_input")?;
             let t2 = super::number(&hw, "temp2_input")?;
@@ -242,9 +253,15 @@ pub fn guarded(dev: &Path, cpu: &str, gpu: &str, seconds: u32, live: bool) -> io
             })?;
             let a = floor.0.max(2 * u32::from(cs.update(&cpu, t1 / 1000)));
             let b = floor.1.max(2 * u32::from(gs.update(&gpu, t2 / 1000)));
+            let measured = if request {
+                let pair = super::number(dev, "fan_request_raw")?;
+                format!("  采样时 EC 请求 {}/{}", pair >> 8, pair & 255)
+            } else {
+                String::new()
+            };
             writeln!(
                 io::stdout().lock(),
-                "{label} {step} CPU {}°C {r1} RPM -> raw {a}  GPU {}°C {r2} RPM -> raw {b}",
+                "{label} {step} CPU {}°C {r1} RPM -> raw {a}  GPU {}°C {r2} RPM -> raw {b}{measured}",
                 t1 / 1000,
                 t2 / 1000
             )?;
@@ -258,17 +275,19 @@ pub fn guarded(dev: &Path, cpu: &str, gpu: &str, seconds: u32, live: bool) -> io
         },
         seconds,
         Duration::from_secs(1),
-    )?;
+    );
     if live {
         if super::number(dev, "manual_active")? != 0 || super::number(dev, "fan_control_raw")? != 0
         {
-            return Err(io::Error::other("手动状态或 EC 控制字节未清零"));
+            return Err(io::Error::other(format!(
+                "手动状态或 EC 控制字节未清零，运行结果 {result:?}"
+            )));
         }
         super::line(format_args!(
             "曲线结束，已核对 manual_active=0 和 EC 控制字节清零"
         ))?;
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

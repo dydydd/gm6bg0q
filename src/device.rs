@@ -50,6 +50,7 @@ pub fn read(
         18 => (ec.read(0x767)? >> 4) & 1,
         // Independent ECRR check of the two WMI-controlled fan mode bytes.
         22 => return Ok(i32::from(u16::from_be_bytes([ecrr(0x7c5)?, ecrr(0x7c6)?]))),
+        23 => return Ok(i32::from(u16::from_be_bytes([ecrr(0x461)?, ecrr(0x469)?]))),
         _ => return Err(-22),
     };
     Ok(i32::from(value))
