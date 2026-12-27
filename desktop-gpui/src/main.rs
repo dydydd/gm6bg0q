@@ -109,6 +109,16 @@ fn run_check() -> Result<(), String> {
     } else {
         println!("gpu_power: unavailable");
     }
+    println!(
+        "curve_control: {}",
+        if backend.is_mock() {
+            "mock"
+        } else if snapshot.curve_available {
+            "available"
+        } else {
+            "preview only"
+        }
+    );
     println!("dynamic_boost: {}", snapshot.boost.dynamic_boost);
     println!(
         "powerd: active={} unit_file={} load={}",

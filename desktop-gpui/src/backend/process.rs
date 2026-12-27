@@ -142,6 +142,9 @@ impl CliBackend {
         }
 
         let detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if matches!(action, Action::CurveTrial(_)) {
+            return trial_result(&detail);
+        }
         if detail.is_empty() {
             Ok(action.summary())
         } else {
@@ -194,6 +197,48 @@ fn old_cli_hint(command: &str, error: String) -> String {
     }
 }
 
+fn trial_result(detail: &str) -> Result<String, String> {
+    let mut lines = detail.lines();
+    for i in 0..9 {
+        if !lines.next().is_some_and(|line| {
+            line.starts_with(&format!("实控目标 {i} CPU ")) && line.contains("采样时 EC 请求 ")
+        }) {
+            return Err("实控采样不完整，请核对驱动状态".into());
+        }
+    }
+    if lines.next() != Some("曲线结束，已核对 manual_active=0 和 EC 控制字节清零")
+        || lines.next().is_some()
+    {
+        return Err("未收到控制字节清零确认，请检查风扇状态".into());
+    }
+    Ok("已退出手动控制，EC 控制字节已清零".into())
+}
+
+fn curve_available(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    let mut devices = entries.flatten().filter(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ABBC0F72-8EA1-11D1-00A0-C90629100000")
+    });
+    let Some(entry) = devices.next() else {
+        return false;
+    };
+    let dev = entry.path().join("gm6bg0q");
+    devices.next().is_none()
+        && [
+            "curve_target",
+            "fan_request_raw",
+            "fan_control_raw",
+            "curve_timeout_ms",
+        ]
+        .iter()
+        .all(|key| dev.join(key).is_file())
+}
+
 impl Backend for CliBackend {
     fn read_snapshot(&self) -> Result<Snapshot, String> {
         if self.mock {
@@ -216,11 +261,13 @@ impl Backend for CliBackend {
             .run(&["curve", CPU_CURVE_PREVIEW, GPU_CURVE_PREVIEW])
             .map_err(|error| old_cli_hint("curve", format!("读取 curve 失败：{error}")))?;
 
-        parse_snapshot(&status, &sensors, &gpu, &boost, &curve).map_err(|error| {
+        let mut snapshot = parse_snapshot(&status, &sensors, &gpu, &boost, &curve).map_err(|error| {
             format!(
                 "无法解析 gm6bg0q 输出：{error}\n请确认 CLI 为支持 status/sensors/gpu/boost/curve 的新版本。"
             )
-        })
+        })?;
+        snapshot.curve_available = curve_available(std::path::Path::new("/sys/bus/wmi/devices"));
+        Ok(snapshot)
     }
 
     fn apply(&self, action: &Action) -> Result<String, String> {
@@ -257,6 +304,48 @@ mod tests {
         assert!(!arguments[1..].iter().any(|arg| arg.contains("/bin/")));
         assert!(!arguments.iter().any(|arg| arg.contains("sh -c")));
         assert!(!arguments.iter().any(|arg| arg.contains(';')));
+    }
+
+    #[test]
+    fn trial_requires_a_unique_device_with_all_curve_attributes() {
+        let root =
+            std::env::temp_dir().join(format!("gm6bg0q-curve-device-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let id = "ABBC0F72-8EA1-11D1-00A0-C90629100000";
+        let dev = root.join(format!("{id}-8/gm6bg0q"));
+        std::fs::create_dir_all(&dev).unwrap();
+        for key in [
+            "curve_target",
+            "fan_control_raw",
+            "curve_timeout_ms",
+            "fan_request_raw",
+        ] {
+            assert!(!curve_available(&root));
+            std::fs::write(dev.join(key), "").unwrap();
+        }
+        assert!(curve_available(&root));
+        std::fs::create_dir(root.join(format!("{id}-9"))).unwrap();
+        assert!(!curve_available(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trial_uses_exact_argv_and_requires_verified_release() {
+        let action = Action::CurveTrial(crate::curves::Curves::trial_preset().trial().unwrap());
+        assert_pkexec_write(
+            action,
+            &[
+                "curve-run",
+                "0:90,55/50:90,75/70:90,83/80:100",
+                "0:90,45/40:90,55/50:90,65/60:100",
+                "9",
+            ],
+        );
+        let mut out: String=(0..9).map(|i|format!("实控目标 {i} CPU 76°C 5085 RPM -> raw 180  GPU 34°C 4834 RPM -> raw 180  采样时 EC 请求 180/180\n")).collect();
+        assert!(trial_result(&out).is_err());
+        out.push_str("曲线结束，已核对 manual_active=0 和 EC 控制字节清零");
+        assert!(trial_result(&out).is_ok());
+        assert!(trial_result(&out.replace("目标 4", "目标 3")).is_err());
     }
 
     #[test]

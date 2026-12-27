@@ -134,6 +134,7 @@ impl Backend for MockBackend {
 
 fn apply_mock(snapshot: &mut Snapshot, action: Action) {
     match action {
+        Action::CurveTrial(_) => {}
         Action::SetMode(mode) => {
             snapshot.status.ec_mode = mode;
             snapshot.status.uefi_mode = Some(mode);
@@ -166,6 +167,7 @@ fn apply_mock(snapshot: &mut Snapshot, action: Action) {
 
 pub fn mock_snapshot() -> Snapshot {
     Snapshot {
+        curve_available: true,
         status: StatusSnapshot {
             uefi_mode: Some(Mode::Office),
             ec_mode: Mode::Office,

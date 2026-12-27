@@ -62,7 +62,7 @@ GM6BG0Q_MOCK=1 ./target/release/gm6bg0q-center-gpui --check
 2. 当前 GPUI 可执行文件同目录下的 `gm6bg0q`（预构建预览需要这个 sibling）
 3. `/usr/bin/gm6bg0q`
 
-读取只调用 `status`、`sensors`、`gpu`、`boost` 和离线 `curve` 预览。预构建预览建议在 GPUI 二进制旁放置 `gm6bg0q` 0.3.1；已安装的 0.1.0-4 用于经过授权的实机写入。输出经过严格解析：未知、重复、缺字段或不一致的行都会变成可见的“CLI 不可用 / 输出不兼容”状态，不会用假数据顶替真实错误。
+后台还会检查曲线接口文件是否存在。读取命令只调用 `status`、`sensors`、`gpu`、`boost` 和离线 `curve` 预览。预构建预览建议在 GPUI 二进制旁放置 `gm6bg0q` 0.3.1；试运行需要已安装的 0.3.1-6 或兼容新版。输出经过严格解析：未知、重复、缺字段或不一致的行都会变成可见的“CLI 不可用 / 输出不兼容”状态，不会用假数据顶替真实错误。
 
 ## 写入安全
 
@@ -77,6 +77,7 @@ GM6BG0Q_MOCK=1 ./target/release/gm6bg0q-center-gpui --check
 ```text
 mode office|balance|turbo
 fan boost|auto
+curve-run CPU GPU 9
 brightness 0..4
 rgb RRGGBB
 charge high-capacity|balanced|stationary
@@ -106,7 +107,10 @@ reset-tdp
 - 每档可编辑升温阈值、降温阈值和占空比；固定端点（首档 0/0、末档 100%）会禁用对应按钮。
 - 任何会破坏 `rise > fall`、阈值单调、占空比单调的修改都会被拒绝并提示。
 - 可保存/载入到 `$XDG_CONFIG_HOME/gm6bg0q-center/fan-curve.txt`（无 `XDG_CONFIG_HOME` 时用 `$HOME/.config/gm6bg0q-center/fan-curve.txt`）。
-- 这是**自定义预览（非 OEM）**；不写 EC、不写未知风扇表、不执行 shell。
+- 预览、载入和保存只修改本地数据。点击“载入测试曲线”会替换编辑区的两路草稿，起步 90%，原文件保持不变。
+- “试运行 9 秒”要求两路最低 50%，且在 CPU 87°C、GPU 70°C 之前达到满速。需要模块启用 `enable_writes=1 enable_curve=1` 并提供 `fan_request_raw`。旧驱动保留编辑与预览。
+- 确认面板展示固定参数。经 Polkit 授权后，CLI 负责实控，GPUI 暂停刷新。准备与恢复合计约 55 秒，关闭窗口不能保证中断。返回后核对九次采样、控制字节清零信息和新快照的自动模式。
+- 已验证 CLI 单机短测，GPUI 的 Polkit 实机写入仍待验收。
 
 ## CPU 封装功耗
 

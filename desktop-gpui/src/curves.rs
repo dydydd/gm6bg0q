@@ -17,7 +17,7 @@ const CHANNELS: usize = 2;
 const ROWS: usize = 4;
 
 /// Two independent four-level fan curves.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Curves {
     curves: [[[u8; 3]; ROWS]; CHANNELS],
     /// Current hysteresis level per channel, 0..=3.
@@ -38,7 +38,46 @@ impl Default for Curves {
     }
 }
 
+/// Validated, immutable copy of the two channels shown at confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trial(Curves);
+
+impl Trial {
+    pub fn arguments(self) -> Vec<String> {
+        vec![
+            "curve-run".into(),
+            self.0.encode(0),
+            self.0.encode(1),
+            "9".into(),
+        ]
+    }
+}
+
 impl Curves {
+    pub fn trial_preset() -> Self {
+        Self {
+            curves: [
+                [[0, 0, 90], [55, 50, 90], [75, 70, 90], [83, 80, 100]],
+                [[0, 0, 90], [45, 40, 90], [55, 50, 90], [65, 60, 100]],
+            ],
+            level: [0, 0],
+        }
+    }
+
+    pub fn trial(&self) -> Result<Trial, &'static str> {
+        for (rows, limit) in self.curves.iter().zip([87, 70]) {
+            if !Self::validate(rows)
+                || rows[0][2] < 50
+                || !rows
+                    .iter()
+                    .any(|[rise, _, duty]| *duty == 100 && *rise < limit)
+            {
+                return Err("试运行要求最低 50%，CPU 在 87°C 前、GPU 在 70°C 前达到 100%");
+            }
+        }
+        Ok(Trial(*self))
+    }
+
     /// Adjust one field by `delta`.
     ///
     /// `field` is `0 = rise`, `1 = fall`, `2 = duty`.
@@ -177,10 +216,10 @@ impl Curves {
         if channel >= CHANNELS || !temp.is_finite() {
             return None;
         }
-        let mut cool = self.clone();
+        let mut cool = *self;
         cool.level[channel] = 0;
         let rising = cool.duty(channel, temp)?;
-        let mut hot = self.clone();
+        let mut hot = *self;
         hot.level[channel] = ROWS - 1;
         let falling = hot.duty(channel, temp)?;
         Some((rising, falling))
@@ -360,6 +399,23 @@ impl Curves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_validated_pairs_can_enter_a_trial() {
+        assert!(Curves::default().trial().is_err());
+        let mut curves = Curves::trial_preset();
+        let captured = curves.trial().unwrap();
+        assert!(curves.step(0, 0, 2, -40));
+        assert!(curves.trial().is_ok());
+        assert_ne!(captured.arguments(), curves.trial().unwrap().arguments());
+        assert!(curves.step(0, 0, 2, -1));
+        assert!(curves.trial().is_err());
+        for (channel, delta) in [(0, 4), (1, 5)] {
+            let mut c = Curves::trial_preset();
+            assert!(c.step(channel, 3, 0, delta));
+            assert!(c.trial().is_err());
+        }
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6

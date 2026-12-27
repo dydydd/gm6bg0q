@@ -94,6 +94,19 @@ impl WritePhase {
 fn verify_readback(action: Action, snapshot: &Snapshot) -> Result<ReadbackCheck, (String, String)> {
     let mismatch = |expected: String, actual: String| Err((expected, actual));
     match action {
+        Action::CurveTrial(_) => {
+            if snapshot.status.manual_active || snapshot.status.boost {
+                mismatch(
+                    "固件自动调速".into(),
+                    format!(
+                        "手动模式 {}，强冷 {}",
+                        snapshot.status.manual_active, snapshot.status.boost
+                    ),
+                )
+            } else {
+                Ok(ReadbackCheck::Matched)
+            }
+        }
         Action::SetMode(expected) => {
             let actual = snapshot.status.ec_mode;
             if actual == expected {
@@ -276,6 +289,33 @@ impl<B: Backend> ControlCenter<B> {
         }
     }
 
+    pub fn trial_ready(&self) -> Result<(), &'static str> {
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.snapshot_fresh) else {
+            return Err("等待刷新硬件状态");
+        };
+        if !snapshot.curve_available {
+            return Err("当前驱动未开放限时实控，仍可编辑和保存曲线");
+        }
+        let status = &snapshot.status;
+        if status.boost || status.manual_active {
+            return Err("请先恢复固件自动调速");
+        }
+        if !self.backend.is_mock() && (status.pl1 != 0 || status.pl2 != 0 || status.pl4 != 0) {
+            return Err("有功耗覆盖，暂时不能试运行");
+        }
+        let s = &snapshot.sensors;
+        if !(0.0..87.0).contains(&s.cpu_temp_c)
+            || !(0.0..70.0).contains(&s.gpu_temp_c)
+            || s.cpu_temp_c == 0.0
+            || s.gpu_temp_c == 0.0
+            || !(1699..=5445).contains(&s.cpu_rpm)
+            || !(1699..=5445).contains(&s.gpu_rpm)
+        {
+            return Err("温度或转速超出试运行范围");
+        }
+        Ok(())
+    }
+
     /// First explicit user action: stage the write and show its confirmation.
     pub fn request(&mut self, action: Action) -> Result<(), String> {
         if !self.phase.can_request() {
@@ -283,6 +323,9 @@ impl<B: Backend> ControlCenter<B> {
         }
         if !self.snapshot_fresh || self.snapshot.is_none() {
             return Err("没有可用的最新状态快照，已阻止写入；请先成功刷新后再试".to_owned());
+        }
+        if matches!(action, Action::CurveTrial(_)) {
+            self.trial_ready()?;
         }
         self.phase = WritePhase::Confirming { action };
         Ok(())
@@ -412,6 +455,33 @@ mod tests {
         let mut center = ControlCenter::new(backend.clone());
         center.refresh().expect("initial read");
         (backend, center)
+    }
+
+    #[test]
+    fn trial_requires_capability_and_fresh_auto_readback() {
+        let (backend, mut center) = center();
+        let action = Action::CurveTrial(crate::curves::Curves::trial_preset().trial().unwrap());
+        center.snapshot.as_mut().unwrap().curve_available = false;
+        assert!(center.request(action).is_err());
+        center.refresh().unwrap();
+        center.snapshot.as_mut().unwrap().sensors.gpu_temp_c = 70.0;
+        assert!(center.request(action).is_err());
+        center.refresh().unwrap();
+        center.request(action).unwrap();
+        center.cancel();
+        assert_eq!(backend.write_count(), 0);
+        center.request(action).unwrap();
+        center.confirm().unwrap();
+        let mut stuck = mock_snapshot();
+        stuck.status.manual_active = true;
+        center.complete(Ok("ok".into()), Ok(stuck));
+        assert!(matches!(center.phase(), WritePhase::Mismatch { .. }));
+        assert!(center.request(action).is_err());
+        center.refresh().unwrap();
+        center.request(action).unwrap();
+        center.confirm().unwrap();
+        center.execute_pending().unwrap();
+        assert!(matches!(center.phase(), WritePhase::Success { .. }));
     }
 
     #[test]
@@ -642,6 +712,7 @@ mod tests {
             );
             let snapshot = center.snapshot().unwrap();
             match action {
+                Action::CurveTrial(_) => assert!(!snapshot.status.manual_active),
                 Action::SetMode(mode) => assert_eq!(snapshot.status.ec_mode, mode),
                 Action::SetBoost(enabled) => assert_eq!(snapshot.status.boost, enabled),
                 Action::SetBrightness(level) => assert_eq!(snapshot.status.brightness, level),

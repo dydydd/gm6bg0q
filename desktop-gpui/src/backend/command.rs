@@ -171,6 +171,7 @@ impl fmt::Display for RgbColor {
 /// Every write the console is allowed to request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    CurveTrial(crate::curves::Trial),
     SetMode(Mode),
     SetBoost(bool),
     SetBrightness(Brightness),
@@ -188,6 +189,7 @@ impl Action {
     pub fn arguments(self) -> Vec<String> {
         let pair = |first: &str, second: &str| vec![first.to_owned(), second.to_owned()];
         match self {
+            Self::CurveTrial(pair) => pair.arguments(),
             Self::SetMode(mode) => pair("mode", mode.cli()),
             Self::SetBoost(enabled) => pair("fan", if enabled { "boost" } else { "auto" }),
             Self::SetBrightness(level) => vec!["brightness".to_owned(), level.to_string()],
@@ -210,6 +212,7 @@ impl Action {
 
     pub fn summary(self) -> String {
         match self {
+            Self::CurveTrial(_) => "双风扇曲线试运行 9 秒".to_owned(),
             Self::SetMode(mode) => format!("切换性能档位为「{}」", mode.label()),
             Self::SetBoost(true) => "临时开启风扇 Boost".to_owned(),
             Self::SetBoost(false) => "恢复风扇自动控制".to_owned(),
@@ -227,7 +230,9 @@ impl Action {
     }
 
     pub fn confirmation_body(self) -> &'static str {
-        if self.destructive() {
+        if matches!(self, Self::CurveTrial(_)) {
+            "将临时接管两路风扇，准备和恢复共约 55 秒。CPU 达 87°C 或 GPU 达 70°C 会退出。关闭窗口后限时任务可能继续，结束自动交回固件。"
+        } else if self.destructive() {
             "此操作会清除 TDP 持久化设置，属于高风险写入。它不会自动恢复，也不会修改风扇表。默认取消；只有明确点击高风险确认按钮后才会执行。"
         } else {
             "将修改 EC、键盘或电源设置。确认后执行，并在完成后重新读取状态；默认取消。"
@@ -236,6 +241,7 @@ impl Action {
 
     pub const fn command_name(self) -> &'static str {
         match self {
+            Self::CurveTrial(_) => "curve-run",
             Self::SetMode(_) => "mode",
             Self::SetBoost(_) => "fan",
             Self::SetBrightness(_) => "brightness",

@@ -94,7 +94,7 @@ impl Page {
         match self {
             Self::Overview => "实时温度、转速、显卡功耗与 Dynamic Boost",
             Self::Performance => "办公 / 均衡 / 狂暴，以及临时风扇 Boost",
-            Self::Thermal => "自定义升降温度与占空比，仅作本地预览",
+            Self::Thermal => "分别设置 CPU 和 GPU 的升降温阈值与占空比",
             Self::Lighting => "0–4 级背光与常用颜色",
             Self::System => "充电策略、USB 关机供电、插电自动开机与 Fn 锁",
             Self::Diagnostics => "连接状态、CPU 封装功耗与读取信息",
@@ -1708,35 +1708,34 @@ impl CenterApp {
                 )
         });
 
+        let trial = self.flow.trial_ready().and_then(|_| self.curves.trial());
+        let hint = match trial {
+            Err(reason) => reason,
+            Ok(_) if self.backend.is_mock() => "演示模式，仅模拟确认和恢复流程",
+            Ok(_) => "两路同时运行，结束后恢复自动调速。含准备和清表共约 1 分钟。",
+        };
         v_flex()
             .gap_5()
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .p_4()
-                    .rounded_2xl()
-                    .bg(rgb(MINT).alpha(0.08))
-                    .border_1()
-                    .border_color(rgb(MINT).alpha(0.28))
-                    .child(icon(IconName::Sparkles, MINT, 18.0))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
-                                    .child("自定义曲线（本地预览）"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("只保存在本机配置中，不会修改风扇硬件。"),
-                            ),
-                    ),
+                card()
+                    .child(h_flex().justify_between().items_center().gap_3()
+                        .child(v_flex().flex_1().min_w(px(0.)).gap_1()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("双风扇限时试运行"))
+                            .child(div().text_xs().whitespace_normal().text_color(rgb(if trial.is_ok() { MINT } else { MUTED })).child(hint)))
+                        .child(Button::new("curve-preset").small().secondary().label("载入测试曲线")
+                            .disabled(locked).on_click(cx.listener(|this,_,_,cx|{
+                                this.curves=Curves::trial_preset();
+                                this.curve_feedback=Some((true,"已载入两路 90% 起步的测试曲线，尚未保存或写入".into()));
+                                cx.notify();
+                            })))
+                        .child(Button::new("curve-run").small().primary().label("试运行 9 秒")
+                            .disabled(locked || trial.is_err()).on_click(cx.listener(|this,_,_,cx|{
+                                if let Ok(pair)=this.curves.trial() {
+                                    this.stage(Action::CurveTrial(pair),cx);
+                                }
+                            }))))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(
+                        "保存只更新本地文件。试运行保留接管前的速度请求下限，CPU 达 87°C 或 GPU 达 70°C 时退出。"))
             )
             .child(
                 card()
@@ -1807,7 +1806,7 @@ impl CenterApp {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("自定义曲线只保存在本机，可在诊断页查看配置文件位置。"),
+                            .child("曲线不会自动应用。诊断页可查看配置文件位置。"),
                     ),
             )
             .into_any_element()
@@ -2642,7 +2641,7 @@ impl CenterApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT))
-                                    .child("正在执行并重新读取状态…"),
+                                    .child(if matches!(action,Action::CurveTrial(_)) { "正在准备、试运行或恢复自动调速，期间暂停刷新…" } else { "正在执行并重新读取状态…" }),
                             )
                             .child(
                                 div()
@@ -2681,7 +2680,11 @@ impl CenterApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(MINT))
-                                            .child("已应用"),
+                                            .child(match action {
+                                                Action::CurveTrial(_) if self.backend.is_mock() => "模拟试运行已结束",
+                                                Action::CurveTrial(_) => "试运行已结束，已恢复自动调速",
+                                                _ => "已应用",
+                                            }),
                                     )
                                     .child(
                                         div()
