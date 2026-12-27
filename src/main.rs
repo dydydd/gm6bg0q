@@ -335,6 +335,21 @@ fn main() -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
+    if let Action::CurveCheck(seconds) | Action::CurveRun(seconds) = action {
+        let live = matches!(action, Action::CurveRun(_));
+        let _guard = if live {
+            if !dev.join("curve_target").try_exists()? || fs::read_to_string(WRITES)?.trim() != "Y"
+            {
+                return Err(io::Error::other(
+                    "需要支持 curve_target 的模块并启用 enable_writes=1 enable_curve=1",
+                ));
+            }
+            Some(lock("gm6bg0q.lock")?)
+        } else {
+            None
+        };
+        return curve::guarded(&dev, positional(1)?, positional(2)?, seconds, live);
+    }
     if action == Action::Status {
         outln!("EC {}", MODES[profile(&dev)? as usize]);
         for key in [

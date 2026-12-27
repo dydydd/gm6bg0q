@@ -157,6 +157,120 @@ pub fn preview(cpu: &str, gpu: &str, seconds: u32) -> io::Result<()> {
     interactive(&cpu_curve, &gpu_curve, seconds)
 }
 
+fn live_curve(text: &str, cutoff: u32) -> io::Result<Curve> {
+    let curve = parse_curve(text)?;
+    if curve.levels[0].duty < 50
+        || !curve
+            .levels
+            .iter()
+            .any(|level| level.duty == 100 && u32::from(level.rise) < cutoff)
+    {
+        return Err(invalid(
+            "实控要求最低 50%，CPU 在 87°C 前、GPU 在 70°C 前达到 100%",
+        ));
+    }
+    Ok(curve)
+}
+
+fn session(
+    mut tick: impl FnMut(u32) -> io::Result<u32>,
+    mut send: impl FnMut(u32) -> io::Result<()>,
+    seconds: u32,
+    interval: Duration,
+) -> io::Result<()> {
+    let first = tick(0)?;
+    send(0x10000 | first)?;
+    let start = std::time::Instant::now();
+    let until = start + interval * seconds;
+    let result = (|| {
+        for step in 1..=seconds {
+            thread::sleep(
+                (start + interval * step).saturating_duration_since(std::time::Instant::now()),
+            );
+            if step == seconds {
+                break;
+            }
+            let pair = tick(step)?;
+            if !interval.is_zero() && std::time::Instant::now() >= until {
+                break;
+            }
+            send(pair)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = send(0) {
+        return Err(io::Error::other(format!(
+            "曲线释放未确认 ({e})，请检查 manual_active 和内核日志。运行结果 {result:?}"
+        )));
+    }
+    result
+}
+
+pub fn guarded(dev: &Path, cpu: &str, gpu: &str, seconds: u32, live: bool) -> io::Result<()> {
+    use gm6bg0q::manual::{CPU_CUTOFF, GPU_CUTOFF, check_sample};
+    use std::io::Write;
+    let cpu = live_curve(cpu, CPU_CUTOFF)?;
+    let gpu = live_curve(gpu, GPU_CUTOFF)?;
+    let hw = super::unique(&dev.with_file_name("hwmon"), |s| s.starts_with("hwmon"))?;
+    if fs::read_to_string(hw.join("name"))?.trim() != "gm6bg0q" {
+        return Err(io::Error::other("未知 hwmon 设备"));
+    }
+    for attr in ["boost", "manual_active", "pl1", "pl2", "pl4"] {
+        if super::number(dev, attr)? != 0 {
+            return Err(io::Error::other(format!("{attr} 非零，无法接管")));
+        }
+    }
+    let floor = (
+        super::number(dev, "cpu_fan_raw")?,
+        super::number(dev, "gpu_fan_raw")?,
+    );
+    if floor.0 > 200 || floor.1 > 200 {
+        return Err(io::Error::other("初始风扇请求越界"));
+    }
+    let (mut cs, mut gs) = (FanState::new(), FanState::new());
+    let label = if live { "实控目标" } else { "只读演练" };
+    session(
+        |step| {
+            let t1 = super::number(&hw, "temp1_input")?;
+            let t2 = super::number(&hw, "temp2_input")?;
+            let r1 = super::number(&hw, "fan1_input")?;
+            let r2 = super::number(&hw, "fan2_input")?;
+            check_sample(t1, t2, r1, r2).map_err(|_| {
+                io::Error::other(format!(
+                    "风扇保护触发，CPU {t1} m°C {r1} RPM，GPU {t2} m°C {r2} RPM"
+                ))
+            })?;
+            let a = floor.0.max(2 * u32::from(cs.update(&cpu, t1 / 1000)));
+            let b = floor.1.max(2 * u32::from(gs.update(&gpu, t2 / 1000)));
+            writeln!(
+                io::stdout().lock(),
+                "{label} {step} CPU {}°C {r1} RPM -> raw {a}  GPU {}°C {r2} RPM -> raw {b}",
+                t1 / 1000,
+                t2 / 1000
+            )?;
+            Ok((a << 8) | b)
+        },
+        |target| {
+            if live {
+                super::submit(dev, "curve_target", target)?;
+            }
+            Ok(())
+        },
+        seconds,
+        Duration::from_secs(1),
+    )?;
+    if live {
+        if super::number(dev, "manual_active")? != 0 || super::number(dev, "fan_control_raw")? != 0
+        {
+            return Err(io::Error::other("手动状态或 EC 控制字节未清零"));
+        }
+        super::line(format_args!(
+            "曲线结束，已核对 manual_active=0 和 EC 控制字节清零"
+        ))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +367,50 @@ mod tests {
         assert_eq!((cs.update(&cpu, 51), gs.update(&gpu, 60)), (45, 50));
         assert_eq!((cs.update(&cpu, 50), gs.update(&gpu, 60)), (30, 50));
         assert_eq!((cs.update(&cpu, 30), gs.update(&gpu, 45)), (30, 20));
+    }
+    #[test]
+    fn live_requires_minimum_and_full_speed_before_cutoff() {
+        assert!(live_curve("0:50,86/80:100", 87).is_ok());
+        for text in ["0:49,86/80:100", "0:50,87/80:100", "0:0,60/50:100"] {
+            assert!(live_curve(text, 87).is_err());
+        }
+        assert!(live_curve("0:50,70/65:100", 70).is_err());
+        assert!(parse_curve("0:0,70/65:100").is_ok());
+    }
+
+    #[test]
+    fn only_one_start_and_release_on_every_running_error() {
+        for error_at in 0..=5 {
+            let mut writes = Vec::new();
+            let result = session(
+                |step| {
+                    if step == error_at {
+                        Err(io::Error::other("sensor"))
+                    } else {
+                        Ok(0x6496 + step)
+                    }
+                },
+                |pair| {
+                    writes.push(pair);
+                    if (error_at == 2 && pair == 0x6497)
+                        || (error_at == 3 && pair == 0x16496)
+                        || (error_at == 4 && pair == 0)
+                    {
+                        return Err(io::Error::other("write"));
+                    }
+                    Ok(())
+                },
+                3,
+                Duration::ZERO,
+            );
+            assert_eq!(result.is_ok(), error_at == 5);
+            match error_at {
+                0 => assert!(writes.is_empty()),
+                1 => assert_eq!(writes, [0x16496, 0]),
+                2 => assert_eq!(writes, [0x16496, 0x6497, 0]),
+                3 => assert_eq!(writes, [0x16496]),
+                _ => assert_eq!(writes, [0x16496, 0x6497, 0x6498, 0]),
+            }
+        }
     }
 }

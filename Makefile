@@ -13,6 +13,8 @@ check:
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/transport.c target/libgm6_check.a -o target/check-transport
 	target/check-transport
 	python3 -IB tests/test_ap.py
+	python3 -IB tests/test_curve.py
+	python3 -IB tests/test_smoke.py -b
 	python3 -IB tests/test_dkms.py
 
 cli:

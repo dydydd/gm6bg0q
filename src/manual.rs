@@ -51,10 +51,31 @@ fn staged_byte(request: u16, offset: u16) -> u8 {
     }
 }
 
+/// Software cutoffs from this board's Turbo profile, not silicon ratings.
+pub const CPU_CUTOFF: u32 = 87;
+/// GPU software cutoff in degrees Celsius.
+pub const GPU_CUTOFF: u32 = 70;
+
+/// Fail closed on unavailable telemetry, a stalled fan, or the Turbo full-speed point.
+pub fn check_sample(cpu: u32, gpu: u32, fan1: u32, fan2: u32) -> Result<(), i32> {
+    // Stay inside the measured GM6BG0Q envelope, even if this rejects
+    // a healthy fan outside the historical sample at either end.
+    let observed = 1699..=5445;
+    if cpu == 0 || gpu == 0 || !observed.contains(&fan1) || !observed.contains(&fan2) {
+        return Err(-61);
+    }
+    if cpu >= CPU_CUTOFF * 1000 || gpu >= GPU_CUTOFF * 1000 {
+        return Err(-34);
+    }
+    Ok(())
+}
+
 #[doc = "Own the legacy universal fan table between an active request and its cleanup."]
 pub struct Manual {
     active: bool,
     request: u16,
+    // A failed table write may have landed. Only this single byte is ambiguous.
+    pending: Option<(u16, u8)>,
     attempted: u16,
     ctrl_attempted: bool,
     enable_attempted: bool,
@@ -72,6 +93,7 @@ impl Manual {
         Self {
             active: false,
             request: 0,
+            pending: None,
             attempted: 0,
             ctrl_attempted: false,
             enable_attempted: false,
@@ -89,6 +111,7 @@ impl Manual {
 
     fn reset(&mut self) {
         self.active = false;
+        self.pending = None;
         self.request = 0;
         self.attempted = 0;
         self.ctrl_attempted = false;
@@ -115,6 +138,15 @@ impl Manual {
 
     #[doc = "Apply packed CPU/GPU duty requests, or release with zero."]
     pub fn apply(&mut self, ec: &mut impl Ec, value: u32) -> Result<(), i32> {
+        self.apply_checked(ec, value, |_| Ok(()))
+    }
+
+    fn apply_checked<E: Ec>(
+        &mut self,
+        ec: &mut E,
+        value: u32,
+        before_enable: impl FnOnce(&mut E) -> Result<(), i32>,
+    ) -> Result<(), i32> {
         if value == 0 {
             if !self.active {
                 return Ok(());
@@ -151,7 +183,7 @@ impl Manual {
         Self::check_idle(ec)?;
 
         self.request = value as u16;
-        match self.start(ec) {
+        match self.start(ec, before_enable) {
             Ok(()) => {
                 self.active = true;
                 Ok(())
@@ -172,7 +204,11 @@ impl Manual {
         }
     }
 
-    fn start(&mut self, ec: &mut impl Ec) -> Result<(), i32> {
+    fn start<E: Ec>(
+        &mut self,
+        ec: &mut E,
+        before_enable: impl FnOnce(&mut E) -> Result<(), i32>,
+    ) -> Result<(), i32> {
         let cur5 = ec.read(ADDR_TABLE_CTRL)?;
         if cur5 != 0 {
             return Err(ERR_BUSY);
@@ -201,6 +237,7 @@ impl Manual {
             }
         }
 
+        before_enable(ec)?;
         let ctrl = ec.read(ADDR_TABLE_CTRL)?;
         if ctrl & TABLE_CTRL_BIT == 0 {
             return Err(ERR_IO);
@@ -228,6 +265,91 @@ impl Manual {
         ec.write(ADDR_CPU_REQUEST, (self.request >> 8) as u8)?;
         ec.write(ADDR_GPU_REQUEST, (self.request & 0xff) as u8)?;
         Ok(())
+    }
+
+    fn verify_targets(&self, ec: &mut impl Ec) -> Result<(), i32> {
+        if !self.active
+            || !self.enable_attempted
+            || self.pending.is_some()
+            || ec.read(ADDR_TABLE_CTRL)? != TABLE_CTRL_BIT
+            || ec.read(ADDR_TABLE_ENABLE)? != TABLE_ENABLE_BIT
+            || ec.read(ADDR_FULL_FAN)? & FULL_FAN_BIT != 0
+        {
+            return Err(ERR_BUSY);
+        }
+        for (offset, addr) in [(32, ADDR_CPU_REQUEST), (80, ADDR_GPU_REQUEST)] {
+            let expected = staged_byte(self.request, offset);
+            if ec.read(TABLE_BASE.saturating_add(offset))? != expected || ec.read(addr)? != expected
+            {
+                return Err(ERR_IO);
+            }
+        }
+        Ok(())
+    }
+
+    fn change_target(
+        &mut self,
+        ec: &mut impl Ec,
+        offset: u16,
+        addr: u16,
+        next: u16,
+        mask: u16,
+    ) -> Result<(), i32> {
+        let value = staged_byte(next, offset);
+        if value == staged_byte(self.request, offset) {
+            return Ok(());
+        }
+        self.verify_targets(ec)?;
+        self.pending = Some((offset, value));
+        ec.write(TABLE_BASE.saturating_add(offset), value)?;
+        if ec.read(TABLE_BASE.saturating_add(offset))? != value {
+            return Err(ERR_IO);
+        }
+        self.request = (self.request & !mask) | (next & mask);
+        self.pending = None;
+        ec.write(addr, value)?;
+        self.verify_targets(ec)
+    }
+
+    /// The caller serializes the session and must release on ANY error, including
+    /// a post-write readback failure. None is a watchdog poll, never a start.
+    pub fn curve(
+        &mut self,
+        ec: &mut impl Ec,
+        start: bool,
+        target: Option<u16>,
+        mut sample: impl FnMut() -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if self.active == start {
+            return Err(ERR_BUSY);
+        }
+        let next = target.unwrap_or(self.request);
+        let [cpu, gpu] = next.to_be_bytes();
+        if !(100..=200).contains(&cpu) || !(100..=200).contains(&gpu) {
+            return Err(ERR_INVAL);
+        }
+        let guard = |bus: &mut dyn Ec| {
+            crate::monitor::qualify(|addr| bus.read(addr))?;
+            if bus.read(0x783)? != 0 || bus.read(0x784)? != 0 || bus.read(0x785)? != 0 {
+                return Err(ERR_BUSY);
+            }
+            if start && (bus.read(ADDR_CPU_REQUEST)? > cpu || bus.read(ADDR_GPU_REQUEST)? > gpu) {
+                return Err(ERR_BUSY);
+            }
+            Ok(())
+        };
+        guard(ec)?;
+        sample()?;
+        if start {
+            self.apply_checked(ec, u32::from(next), |bus| {
+                guard(bus)?;
+                sample()
+            })?;
+        } else {
+            self.change_target(ec, 32, ADDR_CPU_REQUEST, next, 0xff00)?;
+            self.change_target(ec, 80, ADDR_GPU_REQUEST, next, 0x00ff)?;
+        }
+        self.verify_targets(ec)
     }
 
     fn cleanup(&mut self, ec: &mut impl Ec) -> Result<(), i32> {
@@ -273,7 +395,7 @@ impl Manual {
             if current == 0 {
                 continue;
             }
-            if current != ours {
+            if current != ours && self.pending != Some((offset, current)) {
                 failed = true;
                 continue;
             }
@@ -706,5 +828,111 @@ mod tests {
         assert_eq!(ec.reg(0xf01), 0x77);
         assert_eq!(ec.reg(0x7c5), 0);
         assert_eq!(ec.reg(0x7c6), 0);
+    }
+    #[test]
+    fn guard_boundaries() {
+        assert_eq!(check_sample(86999, 69999, 1699, 5445), Ok(()));
+        for (cpu, gpu) in [(87000, 45000), (45000, 70000), (0, 50000), (42000, 0)] {
+            assert!(check_sample(cpu, gpu, 3200, 3200).is_err());
+        }
+        for bad in [0, 1, 1698, 5446, 65535] {
+            assert!(check_sample(45000, 40000, bad, 3000).is_err());
+            assert!(check_sample(45000, 40000, 3000, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn curve_refresh_only_touches_changed_channels() {
+        let (mut m, mut ec) = (Manual::new(), MockEc::new());
+        assert_eq!(
+            m.curve(&mut ec, false, Some(0x6496), || Ok(())),
+            Err(ERR_BUSY)
+        );
+        for pair in [0x6364, 0x6463, 0xc9c8, 0xc8c9] {
+            assert_eq!(
+                m.curve(&mut ec, true, Some(pair), || Ok(())),
+                Err(ERR_INVAL)
+            );
+        }
+        for addr in [0x1804, 0x1809, 0x783, 0x784, 0x785] {
+            ec.set(addr, 180);
+            assert_eq!(
+                m.curve(&mut ec, true, Some(0x6496), || Ok(())),
+                Err(ERR_BUSY)
+            );
+            ec.set(addr, 0);
+        }
+        assert!(ec.writes.is_empty());
+        m.curve(&mut ec, true, Some(0x6496), || Ok(())).unwrap();
+        ec.writes.clear();
+        m.curve(&mut ec, false, None, || Ok(())).unwrap();
+        m.curve(&mut ec, false, Some(0x6496), || Ok(())).unwrap();
+        assert!(ec.writes.is_empty());
+        m.curve(&mut ec, false, Some(0xc896), || Ok(())).unwrap();
+        assert_eq!(ec.writes, [(0xf20, 200), (0x1804, 200)]);
+        ec.writes.clear();
+        m.curve(&mut ec, false, Some(0x9664), || Ok(())).unwrap();
+        assert_eq!(
+            ec.writes,
+            [(0xf20, 150), (0x1804, 150), (0xf50, 100), (0x1809, 100)]
+        );
+        m.apply(&mut ec, 0).unwrap();
+        assert!(ec.table_is_zero());
+    }
+
+    #[test]
+    fn curve_failed_updates_before_and_after_landing_are_recoverable() {
+        for step in 1..=4 {
+            for accepted in [false, true] {
+                let (mut m, mut ec) = (Manual::new(), MockEc::new());
+                m.curve(&mut ec, true, Some(0x6464), || Ok(())).unwrap();
+                ec.fail_write = Some((ec.attempts + step, -5, accepted));
+                assert_eq!(m.curve(&mut ec, false, Some(0x96c8), || Ok(())), Err(-5));
+                m.apply(&mut ec, 0).unwrap();
+                assert!(ec.table_is_zero());
+                assert_eq!((ec.reg(0x7c5), ec.reg(0x7c6)), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn curve_preserves_unattempted_and_foreign_targets() {
+        for (addr, value) in [
+            (0x7c5, 0),
+            (0x7c6, 0),
+            (0x751, 0x40),
+            (0x1804, 110),
+            (0x1809, 120),
+            (0xf20, 180),
+            (0xf50, 180),
+        ] {
+            let (mut m, mut ec) = (Manual::new(), MockEc::new());
+            m.curve(&mut ec, true, Some(0x6464), || Ok(())).unwrap();
+            ec.writes.clear();
+            ec.set(addr, value);
+            assert!(m.curve(&mut ec, false, Some(0xb4b4), || Ok(())).is_err());
+            assert!(ec.writes.is_empty());
+            if addr == 0xf20 || addr == 0xf50 {
+                assert_eq!(m.apply(&mut ec, 0), Err(ERR_UNCERTAIN));
+                assert_eq!(ec.reg(addr), value);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_rechecks_before_enabling_and_verifies_requests() {
+        let (mut m, mut ec) = (Manual::new(), MockEc::new());
+        let mut samples = [Ok(()), Err(-34)].into_iter();
+        assert_eq!(
+            m.curve(&mut ec, true, Some(0x6464), || samples.next().unwrap()),
+            Err(-34)
+        );
+        assert!(ec.table_is_zero());
+        assert!(ec.position_of_last_write(0x7c6, 4).is_none());
+        let mut ec = MockEc::new();
+        ec.script_read(0x1809, 3, Ok(0));
+        assert_eq!(m.curve(&mut ec, true, Some(0x9696), || Ok(())), Err(ERR_IO));
+        m.apply(&mut ec, 0).unwrap();
+        assert!(ec.table_is_zero());
     }
 }

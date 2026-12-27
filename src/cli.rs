@@ -12,6 +12,8 @@ gm6bg0q boost start|stop  (显式控制 nvidia-powerd 服务，会改变系统�
 gm6bg0q charge-watch [seconds]  (默认 0 单次, 1..86400)
 gm6bg0q charge-ec
 gm6bg0q curve CPU GPU [seconds]  (只读预览，格式 0:30,80/75:100，省略秒数仅校验曲线)
+gm6bg0q curve-check CPU GPU seconds  (只读演练，1..3600 秒)
+gm6bg0q curve-run CPU GPU seconds  (限时写入，最低 50%，CPU 87°C 或 GPU 70°C 退出)
 gm6bg0q mux
 gm6bg0q mux compare A B A2
 gm6bg0q mode office|balance|gaming|turbo|cycle [--persist]
@@ -47,6 +49,8 @@ pub enum Action {
     ChargeWatch(u32),
     ChargeEc,
     Curve(u32),
+    CurveCheck(u32),
+    CurveRun(u32),
     Mux,
     MuxCompare,
     Touchpad(Option<&'static str>),
@@ -121,6 +125,18 @@ pub fn parse(args: &[&str]) -> io::Result<Action> {
                 .filter(|v| (1..=3600).contains(v))
                 .ok_or_else(invalid)?,
         ),
+        [op @ ("curve-check" | "curve-run"), cpu, gpu, value]
+            if cpu.contains(':') && gpu.contains(':') =>
+        {
+            let seconds = decimal(value)
+                .filter(|v| (1..=3600).contains(v))
+                .ok_or_else(invalid)?;
+            if *op == "curve-check" {
+                CurveCheck(seconds)
+            } else {
+                CurveRun(seconds)
+            }
+        }
         ["mux"] => Mux,
         ["mux", "compare", a, b, c]
             if [a, b, c]
@@ -360,6 +376,29 @@ mod tests {
             &["check", "extra"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn live_curves_require_bounded_explicit_duration() {
+        for op in ["curve-check", "curve-run"] {
+            let args = [op, "0:50,80/70:100", "0:50,60/50:100"];
+            for n in ["1", "3600"] {
+                let secs = n.parse().unwrap();
+                assert_eq!(
+                    parse(&[op, args[1], args[2], n]).unwrap(),
+                    if op == "curve-run" {
+                        CurveRun(secs)
+                    } else {
+                        CurveCheck(secs)
+                    }
+                );
+            }
+            assert!(parse(&args).is_err());
+            assert!(parse(&[op, args[1], args[2], "1", "--persist"]).is_err());
+            for n in ["", "0", "01", "+3", "3601", "4294967296"] {
+                assert!(parse(&[op, args[1], args[2], n]).is_err());
+            }
         }
     }
 

@@ -175,6 +175,32 @@ extern "C" fn gm6_manual(value: u32) -> i32 {
     }
 }
 
+fn curve_sample() -> Result<(), i32> {
+    manual::check_sample(
+        monitor::temperature(0, ecrr)? as u32,
+        monitor::temperature(1, ecrr)? as u32,
+        monitor::rpm(0, ecrr)? as u32,
+        monitor::rpm(1, ecrr)? as u32,
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gm6_curve(start: i32, target: u16) -> i32 {
+    // SAFETY: The Linux caller holds gm6_lock and releases on every error.
+    unsafe {
+        MANUAL.with(manual::Manual::new, |manual| {
+            manual
+                .curve(
+                    &mut ManualBus,
+                    start != 0,
+                    (target != 0).then_some(target),
+                    curve_sample,
+                )
+                .map_or_else(|error| error, |()| 0)
+        })
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn gm6_manual_active() -> i32 {
     // SAFETY: The Linux caller holds gm6_lock and has a single binding.

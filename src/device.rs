@@ -12,7 +12,7 @@ pub fn writable(address: u16) -> bool {
 pub fn read(
     ec: &mut impl Ec,
     index: i32,
-    ecrr: impl FnMut(u16) -> Result<u8, i32>,
+    mut ecrr: impl FnMut(u16) -> Result<u8, i32>,
 ) -> Result<i32, i32> {
     let value = match index {
         0 => match ec.read(0x751)? & 0xb0 {
@@ -48,6 +48,8 @@ pub fn read(
         15 | 16 => return monitor::rpm((index - 15) as u8, ecrr),
         17 => (ec.read(0x726)? >> 3) & 1,
         18 => (ec.read(0x767)? >> 4) & 1,
+        // Independent ECRR check of the two WMI-controlled fan mode bytes.
+        22 => return Ok(i32::from(u16::from_be_bytes([ecrr(0x7c5)?, ecrr(0x7c6)?]))),
         _ => return Err(-22),
     };
     Ok(i32::from(value))

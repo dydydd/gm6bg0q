@@ -9,6 +9,7 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched/signal.h>
 #include <linux/wmi.h>
 #include <linux/workqueue.h>
 
@@ -24,6 +25,9 @@ MODULE_PARM_DESC(enable_f21, "Translate the touchpad shortcut into F21 (default 
 static bool enable_manual;
 module_param(enable_manual, bool, 0400);
 MODULE_PARM_DESC(enable_manual, "Allow timed manual fan control (default off)");
+static bool enable_curve;
+module_param(enable_curve, bool, 0400);
+MODULE_PARM_DESC(enable_curve, "Allow guarded live fan curves (default off)");
 static bool enable_limits;
 module_param(enable_limits, bool, 0400);
 MODULE_PARM_DESC(enable_limits, "Allow TDP limit writes (default off)");
@@ -46,6 +50,7 @@ struct gm6_state {
 	struct delayed_work ac_work;
 	struct delayed_work manual_work;
 	unsigned long manual_deadline;
+	struct pid *curve_owner;
 	u32 values[6];
 	u32 valid;
 };
@@ -57,6 +62,7 @@ extern int gm6_read(int index);
 extern int gm6_write(int index, u32 value);
 extern int gm6_restore(const u32 *values, u32 valid, int adapter);
 extern int gm6_manual(u32 value);
+extern int gm6_curve(int start, u16 target);
 extern int gm6_manual_active(void);
 extern int gm6_limits_active(void);
 extern u16 gm6_key_step(u8 pos, u8 data, u8 aux);
@@ -313,6 +319,98 @@ static ssize_t value_store(struct device *dev, struct device_attribute *attr,
 	return count;
 }
 
+/* Invalidate before attempting cleanup. Even a failed suspend or cleanup
+ * must never let the old writer renew a partially dismantled table. */
+static void gm6_forget_curve(struct gm6_state *state)
+{
+	if (state->curve_owner) {
+		put_pid(state->curve_owner);
+		state->curve_owner = NULL;
+		state->manual_deadline = jiffies;
+	}
+}
+
+static int gm6_stop_curve(struct gm6_state *state)
+{
+	int result;
+
+	gm6_forget_curve(state);
+	result = gm6_manual(0);
+	if (result || gm6_manual_active()) {
+		state->manual_deadline = jiffies;
+		mod_delayed_work(system_wq, &state->manual_work, HZ);
+		dev_err_ratelimited(state->dev, "curve cleanup incomplete (%d), retrying\n", result);
+		return result ? result : -EIO;
+	}
+	return 0;
+}
+
+/* Bit 16 starts a session. Unflagged pairs can only refresh the caller's
+ * live session. A zero stops it. No refresh can stage a new table. */
+static int gm6_curve_locked(struct gm6_state *state, u32 value)
+{
+	bool start = value & BIT(16);
+	u16 target = value;
+	int result;
+	unsigned long deadline, now;
+
+	if (gm6_suspended)
+		return -EIO;
+	if (value > 0x1ffff || (start && !target))
+		return -EINVAL;
+	if (start) {
+		if (state->curve_owner || gm6_manual_active() || gm6_limits_active())
+			return -EBUSY;
+	} else {
+		if (!state->curve_owner || state->curve_owner != task_tgid(current))
+			return -ESTALE;
+		if (!target)
+			return gm6_stop_curve(state);
+		if (time_after_eq(jiffies, state->manual_deadline)) {
+			result = gm6_stop_curve(state);
+			return result ? result : -ETIMEDOUT;
+		}
+	}
+	deadline = jiffies + 3 * HZ;
+	result = gm6_curve(start, target);
+	now = jiffies;
+	if (!result && (time_after_eq(now, deadline) ||
+			(!start && time_after_eq(now, state->manual_deadline))))
+		result = -ETIMEDOUT;
+	if (result) {
+		int cleanup = gm6_stop_curve(state);
+
+		return cleanup ? cleanup : result;
+	}
+	state->manual_deadline = deadline;
+	if (start) {
+		state->curve_owner = get_pid(task_tgid(current));
+		mod_delayed_work(system_wq, &state->manual_work,
+				 min_t(unsigned long, HZ, deadline - now));
+	}
+	return 0;
+}
+
+static ssize_t curve_target_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	u32 value;
+	int result;
+
+	if (!enable_curve || !enable_writes)
+		return -EROFS;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (memchr(buf, 0, count) || kstrtou32(buf, 10, &value))
+		return -EINVAL;
+	guard(mutex)(&gm6_lock);
+	result = gm6_curve_locked(dev_get_drvdata(dev), value);
+	if (result)
+		return result;
+	return count;
+}
+static DEVICE_ATTR_WO(curve_target);
+
 static ssize_t manual_fan_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
 {
@@ -339,6 +437,8 @@ static ssize_t manual_fan_store(struct device *dev, struct device_attribute *att
 		if (limits > 0 || active > 0)
 			return -EBUSY;
 	}
+	if (!value)
+		gm6_forget_curve(state);
 	result = gm6_manual(value);
 	if (result) {
 		if (gm6_manual_active() > 0) {
@@ -367,6 +467,31 @@ static ssize_t manual_fan_active_show(struct device *dev, struct device_attribut
 		return value;
 	return sysfs_emit(buf, "%d\n", value);
 }
+
+/* Read the complete legacy table without changing the EC. This is kept as a
+ * diagnostic surface until a matching two-pass hardware sample proves the
+ * table layout safe to edit. */
+static ssize_t fan_table_show(struct device *dev, struct device_attribute *attr,
+				      char *buf)
+{
+	ssize_t written = 0;
+	u16 address;
+
+	guard(mutex)(&gm6_lock);
+	if (gm6_manual_active())
+		return -EBUSY;
+	if (gm6_qualify())
+		return -ENODEV;
+	for (address = 0x0f00; address <= 0x0f5f; ++address) {
+		int value = gm6_ecrr(address);
+		if (value < 0)
+			return value;
+		written += sysfs_emit_at(buf, written, "%02x%s", value,
+			address == 0x0f5f ? "\n" : " ");
+	}
+	return written;
+}
+static DEVICE_ATTR_RO(fan_table);
 
 static ssize_t tdp_store(struct device *dev, struct device_attribute *attr,
 			 const char *buf, size_t count)
@@ -412,6 +537,7 @@ static SENSOR_DEVICE_ATTR_RW(usb_powershare, value, 18);
 static SENSOR_DEVICE_ATTR_WO(manual_fan, manual_fan, 19);
 static SENSOR_DEVICE_ATTR_RO(manual_active, manual_fan_active, 20);
 static SENSOR_DEVICE_ATTR_WO(tdp, tdp, 21);
+static SENSOR_DEVICE_ATTR_RO(fan_control_raw, value, 22);
 
 static void gm6_touchpad(struct work_struct *work)
 {
@@ -474,11 +600,14 @@ static struct attribute *gm6_attrs[] = {
 	&sensor_dev_attr_ac_auto_boot.dev_attr.attr, &sensor_dev_attr_usb_powershare.dev_attr.attr,
 	&sensor_dev_attr_manual_fan.dev_attr.attr,
 	&sensor_dev_attr_manual_active.dev_attr.attr,
-	&sensor_dev_attr_tdp.dev_attr.attr, NULL
+	&sensor_dev_attr_tdp.dev_attr.attr, &dev_attr_fan_table.attr,
+	&sensor_dev_attr_fan_control_raw.dev_attr.attr, &dev_attr_curve_target.attr, NULL
 };
 
 static umode_t gm6_visible(struct kobject *obj, struct attribute *attr, int index)
 {
+	if (attr == &dev_attr_curve_target.attr)
+		return enable_writes && enable_curve ? attr->mode : 0;
 	if (attr == &sensor_dev_attr_manual_fan.dev_attr.attr)
 		return enable_writes && enable_manual ? attr->mode : 0;
 	if (attr == &sensor_dev_attr_tdp.dev_attr.attr)
@@ -540,10 +669,11 @@ static const struct {
 	{ 0xa4, KEY_RFKILL },
 };
 
-static int gm6_release_manual_locked(void)
+static int gm6_release_manual_locked(struct gm6_state *state)
 {
 	int attempt, active, result;
 
+	gm6_forget_curve(state);
 	active = gm6_manual_active();
 	if (active < 0)
 		return active;
@@ -615,7 +745,18 @@ static void gm6_manual_work(struct work_struct *work)
 		return;
 	}
 	now = jiffies;
-	if (time_before(now, state->manual_deadline)) {
+	if (state->curve_owner) {
+		result = time_before(now, state->manual_deadline) ?
+			gm6_curve(0, 0) : -ETIMEDOUT;
+		now = jiffies;
+		if (result || time_after_eq(now, state->manual_deadline)) {
+			dev_err_ratelimited(state->dev, "curve guard stopped control: %d\n",
+					    result ? result : -ETIMEDOUT);
+			gm6_stop_curve(state);
+			return;
+		}
+		delay = min_t(unsigned long, HZ, state->manual_deadline - now);
+	} else if (time_before(now, state->manual_deadline)) {
 		delay = state->manual_deadline - now;
 		if (!delay)
 			delay = 1;
@@ -640,7 +781,7 @@ static void gm6_teardown(void *data)
 
 	{
 		guard(mutex)(&gm6_lock);
-		result = gm6_release_manual_locked();
+		result = gm6_release_manual_locked(state);
 		if (result)
 			dev_err(state->dev, "failed to release manual fan control: %d\n", result);
 		result = gm6_release_limits_locked();
@@ -662,8 +803,10 @@ static int __maybe_unused gm6_suspend(struct device *dev)
 		return 0;
 	{
 		guard(mutex)(&gm6_lock);
-		result = gm6_release_manual_locked();
+		result = gm6_release_manual_locked(state);
 		if (result) {
+			state->manual_deadline = jiffies;
+			mod_delayed_work(system_wq, &state->manual_work, HZ);
 			dev_err(dev, "failed to release manual fan control: %d\n", result);
 			return result;
 		}
@@ -732,7 +875,7 @@ static void gm6_shutdown(struct wmi_device *wdev)
 		return;
 	{
 		guard(mutex)(&gm6_lock);
-		result = gm6_release_manual_locked();
+		result = gm6_release_manual_locked(state);
 		if (result)
 			dev_err(dev, "failed to release manual fan control: %d\n", result);
 		result = gm6_release_limits_locked();
