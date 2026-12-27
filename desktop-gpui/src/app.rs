@@ -27,7 +27,7 @@ use crate::{
         Action, Backend, Brightness, ChargeProfile, CliBackend, ControlCenter, MockBackend, Mode,
         PowerReading, PowerSampler, RgbColor, Snapshot, WritePhase, mock_enabled,
     },
-    charts::{CurveChart, CurveSeries, Series, TimeChart},
+    charts::{CurveChart, CurveDrag, CurveGesture, Series, TimeChart},
     curves::Curves,
 };
 
@@ -161,6 +161,7 @@ pub struct CenterApp {
     pending_brightness: Option<u8>,
     curves: Curves,
     curve_channel: usize,
+    curve_drag: Option<CurveDrag>,
     curve_feedback: Option<(bool, String)>,
 }
 
@@ -190,6 +191,7 @@ impl CenterApp {
             pending_brightness: None,
             curves: Curves::default(),
             curve_channel: 0,
+            curve_drag: None,
             curve_feedback: None,
         };
         if app.backend.is_mock() {
@@ -362,6 +364,7 @@ impl CenterApp {
             cx.notify();
             return;
         }
+        self.curve_drag = None;
         match self.flow.request(action) {
             Ok(()) => {
                 self.curve_feedback = None;
@@ -460,6 +463,37 @@ impl CenterApp {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn curve_gesture(&mut self, gesture: &CurveGesture, _: &mut Window, cx: &mut Context<Self>) {
+        if self.locked() || self.page != Page::Thermal {
+            self.curve_drag = None;
+            return;
+        }
+        match *gesture {
+            CurveGesture::Start(drag) => {
+                self.curve_channel = drag.handle.channel;
+                self.curve_drag = Some(drag);
+            }
+            CurveGesture::Move(position) | CurveGesture::Release(position) => {
+                let Some(drag) = self.curve_drag else { return };
+                let changed = drag.apply(&mut self.curves, position);
+                if changed {
+                    self.curve_feedback = None;
+                }
+                if matches!(gesture, CurveGesture::Release(_)) {
+                    self.curve_drag = None;
+                } else if !changed {
+                    return;
+                }
+            }
+            CurveGesture::Cancel => {
+                if self.curve_drag.take().is_none() {
+                    return;
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -618,6 +652,7 @@ impl CenterApp {
                 })
                 .hover(|style| style.bg(rgb(SURFACE_HI)))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.curve_drag = None;
                     this.page = page;
                     cx.notify();
                 }))
@@ -1517,23 +1552,17 @@ impl CenterApp {
             }
         });
         let rows = self.curves.rows(channel);
-        let rising = self.curves.points(channel, false);
-        let falling = self.curves.points(channel, true);
-        let chart = CurveChart::new(vec![
-            CurveSeries {
-                label: "升温阈值",
-                color: accent,
-                points: rising,
-            },
-            CurveSeries {
-                label: "降温阈值",
-                color: MINT,
-                points: falling,
-            },
-        ])
-        .render()
-        .into_any_element();
         let locked = self.locked();
+        let chart = CurveChart {
+            curves: self.curves,
+            colors: [CYAN, LAVENDER],
+            selected: channel,
+        }
+        .render(
+            self.curve_drag.map(|d| d.handle),
+            locked,
+            cx.listener(Self::curve_gesture),
+        );
 
         let tabs = h_flex()
             .gap_2()
@@ -1566,6 +1595,7 @@ impl CenterApp {
                         rgb(BORDER)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.curve_drag = None;
                         this.curve_channel = index;
                         this.curve_feedback = None;
                         cx.notify();
@@ -1744,8 +1774,8 @@ impl CenterApp {
                             .justify_between()
                             .items_center()
                             .child(section_heading(
-                                "回差曲线编辑器",
-                                "升温与降温阈值控制回差，占空比需逐档提高",
+                                "风扇曲线编辑器",
+                                "拖动圆点，左右调温度 (°C)，上下调风扇转速 (%)。",
                             ))
                             .child(tabs),
                     )
@@ -1760,7 +1790,7 @@ impl CenterApp {
                                     .text_color(rgb(MUTED))
                                     .child(preview.map(|(temp, rising, falling)| {
                                         format!(
-                                            "当前 {temp:.1}°C 预测：升温路径 {rising}% / 降温路径 {falling}%"
+                                            "{} {temp:.1}°C  ·  升温 {rising}%  /  降温 {falling}%", if channel == 0 { "CPU" } else { "GPU" }
                                         )
                                     }).unwrap_or_else(|| "等待温度读数后显示回差预览".to_owned())),
                             )
@@ -1791,8 +1821,8 @@ impl CenterApp {
             )
             .child(
                 card().child(section_heading(
-                    "CPU / GPU 档位",
-                    "使用 + / − 调整；固定档位不可修改",
+                    if channel == 0 { "CPU 档位微调" } else { "GPU 档位微调" },
+                    "可单独微调降温阈值。转速百分比为控制占空比，实际转速以 RPM 为准。",
                 ))
                     .child(v_flex().gap_2().children(editor_rows)),
             )

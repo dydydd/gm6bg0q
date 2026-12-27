@@ -16,6 +16,13 @@ use std::{
 const CHANNELS: usize = 2;
 const ROWS: usize = 4;
 
+/// One point on a CPU or GPU heating curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveHandle {
+    pub row: usize,
+    pub channel: usize,
+}
+
 /// Two independent four-level fan curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Curves {
@@ -117,6 +124,39 @@ impl Curves {
         }
 
         self.curves[channel] = candidate;
+        true
+    }
+
+    /// Move just one fan level. Preserve its original hysteresis width
+    /// where possible, including when returning from a clamped position.
+    pub fn drag(&mut self, handle: CurveHandle, temp: i16, duty: i16, gap: u8) -> bool {
+        let Some(rows) = self.curves.get_mut(handle.channel) else {
+            return false;
+        };
+        let i = handle.row;
+        if i >= ROWS {
+            return false;
+        }
+        let mut next = *rows;
+        if i > 0 {
+            let previous = rows[i - 1];
+            let max_rise = rows.get(i + 1).map_or(100, |r| r[0] - 1);
+            let rise = temp.clamp(
+                (previous[0] + 1).max(previous[1] + 2).into(),
+                max_rise.into(),
+            ) as u8;
+            let max_fall = rows.get(i + 1).map_or(99, |r| r[1] - 1).min(rise - 1);
+            next[i][0] = rise;
+            next[i][1] = rise.saturating_sub(gap).clamp(previous[1] + 1, max_fall);
+        }
+        if i + 1 < ROWS {
+            let lo = if i == 0 { 0 } else { rows[i - 1][2] };
+            next[i][2] = duty.clamp(lo.into(), rows[i + 1][2].into()) as u8;
+        }
+        if next == *rows || !Self::validate(&next) {
+            return false;
+        }
+        *rows = next;
         true
     }
 
@@ -399,6 +439,77 @@ impl Curves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_cpu_and_gpu_preserves_independent_curves() {
+        let mut curves = Curves::default();
+        let gpu = curves.rows(1);
+        let handle = CurveHandle { channel: 0, row: 1 };
+        assert!(curves.drag(handle, 62, 56, 5));
+        assert_eq!(curves.rows(0)[1], [62, 57, 56]);
+        assert_eq!(curves.preview(0, 58.), Some((30, 56)));
+        assert_eq!(curves.rows(1), gpu);
+        assert!(!curves.drag(handle, 62, 56, 5));
+        assert!(curves.drag(
+            CurveHandle {
+                channel: 1,
+                ..handle
+            },
+            40,
+            38,
+            5
+        ));
+        assert_eq!(curves.encode(0), "0:30,62/57:56,75/70:80,85/80:100");
+        assert_eq!(curves.encode(1), "0:30,40/35:38,70/65:80,80/75:100");
+    }
+
+    #[test]
+    fn dragging_clamps_both_axes_and_preserves_endpoints() {
+        let mut curves = Curves::default();
+        let gpu = |row| CurveHandle { row, channel: 1 };
+        assert!(curves.drag(gpu(0), 60, 110, 0));
+        assert_eq!(curves.rows(1)[0], [0, 0, 50]);
+        assert!(curves.drag(gpu(1), -50, 120, 5));
+        assert_eq!(curves.rows(1)[1], [2, 1, 80]);
+        assert!(curves.drag(gpu(1), 50, -50, 5));
+        assert_eq!(curves.rows(1)[1], [50, 45, 50]);
+        assert!(curves.drag(gpu(1), 100, 70, 5));
+        assert_eq!(curves.rows(1)[1], [69, 64, 70]);
+        assert!(curves.drag(gpu(3), 200, 0, 5));
+        assert_eq!(curves.rows(1)[3], [100, 95, 100]);
+        assert!(!curves.drag(gpu(4), 30, 0, 5));
+        assert!(!curves.drag(CurveHandle { row: 1, channel: 2 }, 30, 0, 5));
+    }
+
+    #[test]
+    fn dragging_never_crosses_neighboring_cooling_thresholds() {
+        let mut curves = Curves::default();
+        assert!(curves.step(0, 2, 1, -18));
+        let original = curves;
+        let h = CurveHandle { channel: 0, row: 2 };
+        assert!(curves.drag(h, 56, 70, 23));
+        assert_eq!(curves.rows(0)[2], [56, 51, 70]);
+        assert!(curves.drag(h, 75, 80, 23));
+        assert_eq!(curves, original);
+    }
+
+    #[test]
+    fn edits_cannot_bypass_trial_limits_or_change_a_captured_trial() {
+        let mut curves = Curves::trial_preset();
+        let trial = curves.trial().unwrap();
+        let original = trial.arguments();
+        let cpu = CurveHandle { channel: 0, row: 0 };
+        assert!(curves.drag(cpu, 0, 49, 0));
+        assert!(curves.trial().is_err());
+        assert!(curves.drag(cpu, 0, 50, 0));
+        assert!(curves.trial().is_ok());
+        let gpu = CurveHandle { channel: 1, row: 3 };
+        assert!(curves.drag(gpu, 70, 100, 5));
+        assert!(curves.trial().is_err());
+        assert!(curves.drag(gpu, 69, 100, 5));
+        assert_ne!(curves.trial().unwrap().arguments(), original);
+        assert_eq!(trial.arguments(), original);
+    }
 
     #[test]
     fn only_validated_pairs_can_enter_a_trial() {
